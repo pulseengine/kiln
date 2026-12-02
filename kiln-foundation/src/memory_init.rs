@@ -171,14 +171,6 @@ impl MemoryInitializer {
         }
     }
 
-    /// Force reinitialization (for testing only)
-    #[cfg(test)]
-    pub fn reset() {
-        MEMORY_INITIALIZED.store(false, Ordering::Release);
-        // ASIL-D safe error reset using atomic pattern
-        INIT_ERROR_PTR.store(core::ptr::null_mut(), Ordering::Release);
-    }
-
     /// Ensure memory system is initialized (safe to call multiple times)
     ///
     /// This is a convenience method that checks if the memory system is already
@@ -247,12 +239,13 @@ pub fn init_crate_memory(crate_id: CrateId) -> Result<()> {
 mod tests {
     use super::*;
 
+    // These tests share the process-wide memory system with every other test
+    // in the crate, so they never reset it: a reset racing another test's
+    // initialize/get_global_capability_context fails that test with
+    // "Memory system not initialized".
     #[test]
-    fn test_memory_initialization() {
-        MemoryInitializer::reset();
-
-        assert!(!MemoryInitializer::is_initialized());
-
+    fn test_memory_initialization_is_idempotent() {
+        MemoryInitializer::initialize().unwrap();
         MemoryInitializer::initialize().unwrap();
 
         assert!(MemoryInitializer::is_initialized());
@@ -260,8 +253,6 @@ mod tests {
 
     #[test]
     fn test_crate_initialization() {
-        MemoryInitializer::reset();
-
         init_crate_memory(CrateId::Component).unwrap();
 
         assert!(MemoryInitializer::is_initialized());
