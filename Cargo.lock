@@ -2521,8 +2521,8 @@ dependencies = [
 
 [[package]]
 name = "rivet-yaml"
-version = "0.42.2"
-source = "git+https://github.com/pulseengine/rivet?tag=v0.42.2#a712e840b213825922066021e526968bec9a3e72"
+version = "0.43.3"
+source = "git+https://github.com/pulseengine/rivet?tag=v0.43.3#3422f42e8461b17ec08dcfb6be215535cc9ede38"
 dependencies = [
  "indexmap",
  "itoa",
