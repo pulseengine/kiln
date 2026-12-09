@@ -5,6 +5,8 @@ name: Verification honesty gate
 # spec suite so the conformance number is continuously re-derived, not typed once, and
 # publishes it as a shields.io endpoint the README badge reads (no hand-typed rate).
 on:
+  # Merge queue: holds the required claim check.
+  merge_group:
   push:
     branches: [main, develop]
   pull_request:

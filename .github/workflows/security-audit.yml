@@ -1,6 +1,9 @@
 name: Security Audit and Analysis
 
 on:
+  # Merge queue: holds required checks. Dependency Review is PR-only (it
+  # needs the PR diff), so in the queue it is skipped, which counts as passed.
+  merge_group:
   push:
     branches: [ main, develop ]
   pull_request:
