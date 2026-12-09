@@ -26,7 +26,9 @@ permissions:
 # PR runs: a newer push cancels the superseded run. main and merge-queue runs
 # are never cancelled; each needs a completed verdict.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+  # Keyed on the event and the PR number, never on the head branch name a
+  # PR author controls, so a PR can never share (and cancel) main's group.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
