@@ -4,8 +4,7 @@ Core Tests, Analysis & Coverage
 Safety Analysis with Clippy
 SCORE-Inspired Safety Verification
 Security Audit (ubuntu-latest)
-Security Audit (macos-latest)
-Security Audit (windows-latest)
+Security Audit (all platforms)
 Traceability (rivet validate)
 Kani proofs and ledger
 Claim check (README ↔ evidence)

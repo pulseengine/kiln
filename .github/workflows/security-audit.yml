@@ -1,6 +1,9 @@
 name: Security Audit and Analysis
 
 on:
+  # Merge queue: holds required checks. Dependency Review is PR-only (it
+  # needs the PR diff), so in the queue it is skipped, which counts as passed.
+  merge_group:
   push:
     branches: [ main, develop ]
   pull_request:
@@ -52,7 +55,7 @@ jobs:
 
   dependency-review:
     name: Dependency Review
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
     if: github.event_name == 'pull_request'

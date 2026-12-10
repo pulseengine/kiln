@@ -12,6 +12,10 @@ on:
   pull_request:
     branches: ["main"]
 
+  # Merge queue: `build` is a required check. The queue only builds; it never
+  # deploys (see the deploy job's condition).
+  merge_group:
+
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
     inputs:
@@ -79,7 +83,7 @@ jobs:
           elif [[ "${{ github.ref_name }}" == "main" && "${{ github.ref_type }}" == "branch" ]]; then
             VERSIONS_TO_PASS="main"
             echo "::notice::Building docs for main branch"
-          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          elif [[ "${{ github.event_name }}" == "pull_request" || "${{ github.event_name }}" == "merge_group" ]]; then
             # For pull requests, build as 'local' version to use local working directory
             VERSIONS_TO_PASS="local"
             echo "::notice::Building docs for pull request using local working directory"
@@ -172,8 +176,9 @@ jobs:
           
   # Deployment job
   deploy:
-    # Only deploy when not a pull request
-    if: github.event_name != 'pull_request'
+    # Deploy only from a push (main or a tag) or a manual run; never from a
+    # pull request or a merge-queue run.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

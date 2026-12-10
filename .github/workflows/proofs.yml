@@ -8,6 +8,8 @@ name: Proofs
 # - a planted unledgered kani::assume turns the ledger check red (ledger control).
 
 on:
+  # Merge queue: holds the required "Kani proofs and ledger" check.
+  merge_group:
   push:
     branches: [ main ]
   pull_request:
