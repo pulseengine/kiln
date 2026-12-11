@@ -553,11 +553,32 @@ mod tests {
         // Should have a valid provider
         assert!(runtime.provider().is_available());
 
-        // Provider level should match capabilities
-        assert_eq!(
-            runtime.provider().simd_level(),
-            runtime.capabilities().level
-        );
+        // The provider never claims more than the host has. It can claim
+        // less: on an AVX-512 host the AVX2 provider is the best kiln has.
+        assert!(runtime.provider().simd_level() <= runtime.capabilities().level);
+    }
+
+    // An AVX-512 host reports level Extended, and kiln has no AVX-512
+    // provider, so the AVX2 provider is chosen. Built from fixed
+    // capabilities, so it checks the same thing on every x86_64 host.
+    #[test]
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    fn avx512_host_gets_the_avx2_provider_below_its_level() {
+        let caps = SimdCapabilities {
+            has_sse2: true,
+            has_sse3: true,
+            has_ssse3: true,
+            has_sse41: true,
+            has_sse42: true,
+            has_avx: true,
+            has_avx2: true,
+            has_avx512f: true,
+            level: SimdLevel::Extended,
+        };
+        let provider = SimdRuntime::select_provider(&caps);
+
+        assert_eq!(provider.simd_level(), SimdLevel::Advanced);
+        assert!(provider.simd_level() <= caps.level);
     }
 
     #[test]
