@@ -220,7 +220,9 @@ jobs:
 
   verus_verification:
     name: Verus Formal Verification
-    runs-on: macos-latest
+    # Hosted macOS runners went unacquired on 4 of 6 main runs (Dec 2026);
+    # the proofs verify the same counts on Linux (17 + 13 + 20).
+    runs-on: ubuntu-24.04
     # Run on pushes to main and manual triggers
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     steps:
@@ -236,15 +238,15 @@ jobs:
         with:
           toolchain: "1.93.0"
       - name: Run Verus verification (StaticVec + StaticQueue + StaticString)
-        # --test_output=errors puts a failing proof's test.log in the job log;
-        # without it a toolchain launch failure shows only "Exit 1" (SR-79, #615).
+        # --test_output=all puts every proof's test.log in the job log: a failing
+        # proof's errors (SR-79, #615) and each passing proof's "N verified" count.
         # --test_env=PATH: rules_verus's runner looks for rustc only under
         # ~/.cargo/bin, ~/.rustup/shims and /usr/local/bin, and Bazel strips PATH
-        # from tests. On macos-26-arm64 image 20261021+ rustc is in none of
-        # those, so the runner fails with "Cannot determine Rust sysroot".
+        # from tests, so a rustc elsewhere fails with "Cannot determine Rust
+        # sysroot" (seen on the macos-26-arm64 image 20261021+).
         run: |
           rustc +1.93.0 --version && command -v rustup rustc
-          bazel test --test_output=errors --test_env=PATH \
+          bazel test --test_output=all --test_env=PATH \
             //kiln-foundation/src/verus_proofs:static_vec_verify \
             //kiln-foundation/src/verus_proofs:static_queue_verify \
             //kiln-foundation/src/verus_proofs:static_string_verify
