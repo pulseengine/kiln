@@ -52,11 +52,9 @@ mod simd_tests {
         // Should have a valid provider
         assert!(runtime.provider().is_available());
 
-        // Provider level should match capabilities
-        assert_eq!(
-            runtime.provider().simd_level(),
-            runtime.capabilities().level
-        );
+        // The provider never claims more than the host has. It can claim
+        // less: on an AVX-512 host the AVX2 provider is the best kiln has.
+        assert!(runtime.provider().simd_level() <= runtime.capabilities().level);
 
         // Test that hardware acceleration detection works
         if runtime.has_acceleration() {
