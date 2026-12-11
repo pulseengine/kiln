@@ -1,0 +1,24 @@
+artifacts:
+
+  - id: SR-133
+    type: requirement
+    title: An embedder registers its own host interface on the host_call seam, and kiln lifts and lowers its calls from the interface's WIT types
+    status: draft
+    release: v0.11.0
+    description: "DRAFT, proposed for v0.11.0. Owner decision kiln-host-start (2026-12-11, relayed by the coordinator; awaiting first-hand confirmation in the kiln session before approval). Consumer: pulseengine/kapsel, whose compiled plan is a component with one import, kapsel:shell/host@0.1.0; kapsel on kiln is planned for kapsel v0.5.0+. REPORTED by kapsel 2026-12-11, not yet re-measured by kiln: meld fuse followed by kiln 0.9.1 refuses that component with '8 unresolved import(s)' (SR-65), and kiln has no way for an embedder to serve an import it does not ship. Today every served import is kiln's own: kiln-wasi and the planned pulseengine:native-exec host, each a HostImportHandler that decodes its own canonical-ABI arguments. meld#400 (closed 2026-10-01) shipped a signature manifest for exports only (SR-63); nothing a fused module carries gives kiln the WIT types of an import. PROPOSED: (1) An embedder registers a host interface before instantiation: its package, interface and version, and one handler per function, which receives lifted component values and returns component values; it never sees core values, linear memory or cabi_realloc. (2) kiln takes each imported function's WIT type from what meld emits for the import (a manifest entry naming the import's module::name, its WIT function type and its memory and realloc), and lifts arguments and lowers results through kiln's one canonical-ABI implementation on the host_call seam (AD-HOSTCALL-001, SR-102), so allocation, return-area writes and alignment and bounds checks are the same as for WASI. (3) An import whose interface is registered but whose type the fused module does not carry, or carries with a type that differs from the registration, is refused at instantiation, naming the import. (4) Planted control: an import nobody registered is still refused at instantiation under SR-65, unchanged. (5) A handler error traps once with its message (SR-77); no default results. OPEN: whether meld adds import entries to meld.signature-manifest or a separate section (asked of meld); whether the registration API is a Rust trait in kiln-runtime only, or also reachable from the kiln CLI through a plugin component; whether kapsel's handler runs in kiln's process. Verified by (once approved): a kilnd test that registers a test interface with string, list, record and result arguments and checks the values the handler receives and the bytes the guest reads back; the same meld-fused component on kiln and on wasmtime with an equivalent host giving the same output; an unregistered import, a registered interface the module lacks types for, and a type mismatch each refused at instantiation before any guest code runs."
+    tags: [host-interface, embedder, kapsel, meld, seam, canonical-abi]
+    links:
+      - type: refines
+        target: SR-102
+      - type: refines
+        target: SR-65
+      - type: refines
+        target: SR-63
+      - type: refines
+        target: SR-77
+      - type: constrained-by
+        target: AD-HOSTCALL-001
+    provenance:
+      created-by: ai
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
