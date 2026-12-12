@@ -3,15 +3,45 @@
 //! Provides functions for integrating cargo-kiln reports with GitHub
 //! workflows, including PR comments and issue creation.
 
-use std::env;
+use std::{env, sync::Arc};
 
 use anyhow::{Context, Result};
+use rustls::{ClientConfig, crypto::CryptoProvider};
+use rustls_platform_verifier::BuilderVerifierExt;
 use serde::{Deserialize, Serialize};
 
 use crate::formatters::{
     MarkdownFormatter, MarkdownReportGenerator, create_github_pr_comment,
     html::{DocumentationReportData, RequirementData, SafetyReportData},
 };
+
+/// The crypto provider for cargo-kiln's HTTPS client: aws-lc-rs, whose
+/// default key-exchange groups put the hybrid post-quantum X25519MLKEM768
+/// first (owner decision pqc-tls, 2026-12-12). Named explicitly so the
+/// client never depends on which provider another crate in the graph
+/// installs as the process default.
+fn tls_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The client's TLS configuration: [`tls_provider`] and the platform's
+/// certificate verifier.
+fn tls_config() -> Result<ClientConfig> {
+    Ok(ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions for the aws-lc-rs provider")?
+        .with_platform_verifier()
+        .context("Platform certificate verifier")?
+        .with_no_client_auth())
+}
+
+/// The HTTPS client cargo-kiln uses for the GitHub API.
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config()?)
+        .build()
+        .context("Failed to build the HTTPS client")
+}
 
 /// GitHub context information from environment variables
 #[derive(Debug, Clone)]
@@ -161,7 +191,7 @@ async fn post_pr_comment(context: &GitHubContext, comment: &str) -> Result<()> {
         body: comment.to_string(),
     };
 
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let response = client
         .post(&url)
         .header("Authorization", format!("token {}", context.token))
@@ -260,4 +290,99 @@ pub struct GitHubConfig {
 
     /// Create issues for critical violations
     pub create_issues: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use rustls::{
+        ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection,
+        client::WebPkiServerVerifier,
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    };
+
+    use super::*;
+
+    const CERT: &[u8] = include_bytes!("../../tests/data/tls-test-cert.pem");
+    const KEY: &[u8] = include_bytes!("../../tests/data/tls-test-key.pem");
+
+    /// Runs a TLS handshake in memory between a client using
+    /// `client_provider` and a server using aws-lc-rs's defaults, and
+    /// returns the key-exchange group the client negotiated.
+    fn negotiated_group(client_provider: Arc<CryptoProvider>) -> NamedGroup {
+        let cert = CertificateDer::from_pem_slice(CERT).expect("test cert");
+        let key = PrivateKeyDer::from_pem_slice(KEY).expect("test key");
+
+        let server_config = ServerConfig::builder_with_provider(tls_provider())
+            .with_safe_default_protocol_versions()
+            .expect("server versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("server cert");
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).expect("test root");
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), client_provider.clone())
+                .build()
+                .expect("verifier");
+        let client_config = ClientConfig::builder_with_provider(client_provider)
+            .with_safe_default_protocol_versions()
+            .expect("client versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+
+        let mut client = ClientConnection::new(
+            Arc::new(client_config),
+            ServerName::try_from("localhost").expect("name"),
+        )
+        .expect("client");
+        let mut server = ServerConnection::new(Arc::new(server_config)).expect("server");
+
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            buf.clear();
+            client.write_tls(&mut buf).expect("client write");
+            server.read_tls(&mut buf.as_slice()).expect("server read");
+            server.process_new_packets().expect("server handshake");
+            buf.clear();
+            server.write_tls(&mut buf).expect("server write");
+            client.read_tls(&mut buf.as_slice()).expect("client read");
+            client.process_new_packets().expect("client handshake");
+        }
+        // Application data flows, so the handshake really completed.
+        client.writer().write_all(b"ping").expect("client data");
+        buf.clear();
+        client.write_tls(&mut buf).expect("client write");
+        server.read_tls(&mut buf.as_slice()).expect("server read");
+        server.process_new_packets().expect("server data");
+        let mut got = [0u8; 4];
+        server.reader().read_exact(&mut got).expect("server data read");
+        assert_eq!(&got, b"ping");
+
+        client.negotiated_key_exchange_group().expect("negotiated group").name()
+    }
+
+    /// Fails if cargo-kiln's client falls back to a classical key exchange
+    /// against a server that offers the hybrid post-quantum group.
+    #[test]
+    fn client_negotiates_x25519mlkem768() {
+        assert_eq!(negotiated_group(tls_provider()), NamedGroup::X25519MLKEM768);
+    }
+
+    /// Control: a client restricted to classical X25519 negotiates X25519
+    /// with the same server, so the test above can tell the two apart.
+    #[test]
+    fn classical_only_client_is_detected() {
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        assert_eq!(negotiated_group(Arc::new(classical)), NamedGroup::X25519);
+    }
+
+    #[test]
+    fn http_client_builds_with_the_aws_lc_rs_config() {
+        http_client().expect("client");
+    }
 }

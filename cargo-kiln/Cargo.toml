@@ -49,6 +49,11 @@ which = "8.0"
 
 # GitHub integration
 reqwest = { version = "0.13", features = ["json"] }
+# The HTTPS client's TLS is configured explicitly with aws-lc-rs, so the
+# hybrid post-quantum X25519MLKEM768 key exchange is negotiated (owner
+# decision pqc-tls). Both crates are already in the graph through reqwest.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 
 # Async trait support
 async-trait = "0.1"
