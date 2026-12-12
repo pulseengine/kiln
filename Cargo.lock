@@ -296,6 +296,8 @@ dependencies = [
  "num_cpus",
  "reqwest",
  "rivet-yaml",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tempfile",
