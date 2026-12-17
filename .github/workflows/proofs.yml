@@ -3,7 +3,9 @@ name: Proofs
 # SR-121 / AD-PROOFLEDGER-001: runs on every PR and push to main.
 # - the proof ledger (safety/verification/proof-ledger.toml) matches the sources
 #   and has not grown against the base commit;
-# - every floor harness listed in the ledger verifies under cargo kani;
+# - every floor harness listed in the ledger verifies under cargo kani, and each
+#   of its kani::cover checks is SATISFIED (none UNSATISFIABLE or UNREACHABLE);
+# - a planted unsatisfiable precondition turns the ledger check red (cover control);
 # - a planted break of a proven property turns Kani red (mutation control);
 # - a planted unledgered kani::assume turns the ledger check red (ledger control).
 
@@ -108,6 +110,26 @@ jobs:
           grep -F "assertion failed: t.state_of(old).is_none()" "$RUNNER_TEMP/kani/mutant.log"
           grep -F "VERIFICATION:- FAILED" "$RUNNER_TEMP/kani/mutant.log"
           git checkout -- kiln-async/src/task.rs
+
+      - name: Cover control - an unsatisfiable precondition turns the ledger check red
+        run: |
+          # Kani still reports VERIFICATION:- SUCCESSFUL for a harness whose
+          # assumptions exclude every input; only its cover shows the proof is vacuous.
+          set -o pipefail
+          git apply safety/verification/mutations/kiln-builtins-unsatisfiable-precondition.patch
+          cargo kani -p kiln-builtins --tests --harness proofs::dispatch_import_returns_zero_without_platform \
+            -Z unstable-options --harness-timeout 10m > "$RUNNER_TEMP/kani/cover-control.log" 2>&1
+          grep -F "VERIFICATION:- SUCCESSFUL" "$RUNNER_TEMP/kani/cover-control.log"
+          if ./target/debug/cargo-kiln proof-ledger check \
+               --kani-log kiln-async="$RUNNER_TEMP/kani/kiln-async.log" \
+               --kani-log kiln-builtins="$RUNNER_TEMP/kani/cover-control.log" \
+               > "$RUNNER_TEMP/cover-control-check.log" 2>&1; then
+            cat "$RUNNER_TEMP/cover-control-check.log"
+            echo "::error::a floor harness with an unsatisfiable precondition passed the ledger check"
+            exit 1
+          fi
+          grep -F "floor harness cover not satisfied: package kiln-builtins" "$RUNNER_TEMP/cover-control-check.log"
+          git checkout -- kiln-builtins/src/lib.rs
 
       - name: Ledger control - an unledgered kani::assume turns the check red
         run: |

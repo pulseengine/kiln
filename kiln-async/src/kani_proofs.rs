@@ -47,9 +47,13 @@ fn verify_fsm_step_total_and_terminal_absorbing() {
         Ok(_next) => {
             // A successful transition can only leave a non-terminal state.
             assert!(!state.is_terminal());
+            // Witness: some (state, event) pair is legal, so the assert is reached.
+            kani::cover!(true, "a legal transition is taken");
         },
         Err(_) => {
             // Illegal transitions are rejected loud — no panic, no silent Ok.
+            // Witness: the absorbing case the proof is about actually occurs.
+            kani::cover!(state.is_terminal(), "a terminal state rejects an event");
         },
     }
 }
@@ -67,7 +71,14 @@ fn verify_ready_queue_never_overflows() {
     for _ in 0..6 {
         if kani::any() {
             // push returns Err when full — never overflows the backing array.
-            let _ = q.push(id);
+            let was_full = q.len() == q.capacity();
+            let pushed = q.push(id);
+            // Witness: the bound is reached and a push against it is refused,
+            // so the overflow property is exercised, not only stated.
+            kani::cover!(
+                was_full && pushed.is_err(),
+                "push on a full queue is refused"
+            );
         } else {
             let _ = q.pop();
         }
@@ -83,6 +94,9 @@ fn verify_task_table_generation_aba_safe() {
     let old = t.spawn().unwrap();
     t.remove(old).unwrap();
     let new = t.spawn().unwrap();
+    // Witness: the freed slot is reused, so the stale handle and the new one
+    // share an index and only the generation tells them apart.
+    kani::cover!(old.index == new.index, "the freed slot is reused");
     // Stale handle (old generation) must not resolve, even if the slot is reused.
     assert!(t.state_of(old).is_none());
     assert!(t.state_of(new).is_some());
