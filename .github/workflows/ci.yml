@@ -35,6 +35,59 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # sieve (sieve.toml) decides which heavy jobs a pull request can affect.
+  # Gated jobs read its `rust` output through the classifier `if:` form, so a
+  # skipped job still reports its required context. Any event but
+  # pull_request (merge_group, push, dispatch) and a failed, cancelled or
+  # silent classifier run every job.
+  classify:
+    name: Classify changes (sieve)
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.sieve.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      # sha256 values from the v0.5.0 SHA256SUMS.txt, verified with cosign
+      # against the sieve release workflow identity before they were copied.
+      - name: Install sieve 0.5.0 (pinned by sha256)
+        env:
+          SIEVE_VERSION: "0.5.0"
+          SIEVE_SHA256_X86_64: "7e09c8db7f1f33097953020639e8db23e107d52a837e76e208e60c4ff97107b5"
+          SIEVE_SHA256_AARCH64: "2fbef98c30fd5b0be14fad99fbdea20b6d24e8da3554dfa2421b3a7147633ecc"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) target=x86_64-unknown-linux-musl; sha="$SIEVE_SHA256_X86_64" ;;
+            aarch64|arm64) target=aarch64-unknown-linux-musl; sha="$SIEVE_SHA256_AARCH64" ;;
+            *) echo "::error::no pinned sieve for $(uname -m)"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/sieve-$SIEVE_VERSION"
+          tgz="$RUNNER_TEMP/sieve.tar.gz"
+          mkdir -p "$dir"
+          curl -sSfL --retry 3 --retry-delay 5 -o "$tgz" \
+            "https://github.com/pulseengine/sieve/releases/download/v$SIEVE_VERSION/sieve-v$SIEVE_VERSION-$target.tar.gz"
+          echo "$sha  $tgz" | sha256sum -c -
+          tar xzf "$tgz" -C "$dir"
+          first="$("$dir/sieve" --version | head -n1)"
+          [ "$first" = "sieve $SIEVE_VERSION" ] || { echo "::error::got '$first'"; exit 1; }
+          echo "$dir" >> "$GITHUB_PATH"
+      - id: sieve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: sieve classify --config sieve.toml --base "$BASE_SHA" --event "$EVENT_NAME" --format github-output --record "$RUNNER_TEMP/sieve-verdict.json"
+      - name: Upload the verdict of record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sieve-verdict-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sieve-verdict.json
+          if-no-files-found: error
+          retention-days: 90
+
   ci_checks_and_docs:
     name: CI Checks & Docs
     runs-on: ubuntu-24.04
@@ -70,6 +123,8 @@ jobs:
 
   code_quality:
     name: Code Quality Checks
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     # Routes fork PRs to GitHub-hosted runners by default. This is NOT a security
     # boundary: a fork PR can edit this file. Isolation is enforced by the org's
     # smithy runner-group policy and fork-PR approval (pulseengine/warte#35).
@@ -119,6 +174,8 @@ jobs:
     # These are quality metrics, not correctness gates; their findings are
     # tracked as issues. Each step reports its result without failing the job.
     name: Quality Report (informational)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -142,6 +199,8 @@ jobs:
 
   core_tests_and_analysis:
     name: Core Tests, Analysis & Coverage
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     # This job runs on push, PR, and all manual triggers (regardless of input)
     steps:
@@ -177,6 +236,8 @@ jobs:
 
   safety_verification:
     name: SCORE-Inspired Safety Verification
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     # Measured over 25 successful runs (2026-10): 1.2-7.9 min, median 3.8.
     # A hung run held this required check for 2h on #540 (#543); fail fast.
@@ -290,6 +351,8 @@ jobs:
 # Coverage job is still Linux-only as tarpaulin only supports Linux
   coverage:
     name: Code Coverage
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -456,6 +519,8 @@ jobs:
   # linked, then runs it in a glibc-less Alpine container.
   musl_static_build:
     name: Static musl build (SR-68)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -537,6 +602,8 @@ jobs:
   # fused by a pinned meld, cached on those two pins.
   sr129_fused_startup:
     name: Fused sieve startup within 2.0 s (SR-129)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.rust != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

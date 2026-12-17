@@ -1,8 +1,8 @@
 name: Security Audit and Analysis
 
 on:
-  # Merge queue: holds required checks. Dependency Review is PR-only (it
-  # needs the PR diff), so in the queue it is skipped, which counts as passed.
+  # Merge queue: holds required checks. Dependency Review's review step is
+  # PR-only (it needs the PR diff); in the queue the job passes without it.
   merge_group:
   push:
     branches: [ main, develop ]
@@ -58,10 +58,14 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
-    if: github.event_name == 'pull_request'
+    # The review needs a PR diff, so only its step is PR-only: on merge_group
+    # and push the job runs and reports success without it, as the skipped
+    # job did before. A job-level `if:` would be a skip sieve's workflow gate
+    # (check-workflows, gate b) cannot tell from a classifier skip.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
+      - if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
         with:
           fail-on-severity: high
           # Allow common open source licenses. Zlib added 2026-06-18: hashbrown

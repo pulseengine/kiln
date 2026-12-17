@@ -1,0 +1,41 @@
+# sieve: which heavy CI jobs a change can affect (pulseengine/sieve).
+# Fails open: anything unclaimed, any CI or toolchain file, any non-PR
+# event (merge_group, push) runs every job.
+schema = "sieve.config.v1"
+
+# HAND-MAINTAINED: paths no gated job reads. rivet validate, the docs
+# build and the claim check read these, and they are never gated.
+[inert]
+files = [
+  "rivet.yaml", "rivet.lock", "feature-model.yaml", "claims.yaml",
+  "cspell.json", "cliff.toml", "CLAUDE.md", "AGENTS.md",
+]
+prefixes = [
+  "safety/requirements/", "safety/stpa/", "safety/stpa-sec/",
+  "safety/verification/", "docs/", ".rivet/",
+]
+
+# Every Rust build and test job in ci.yml. Cargo inputs are followed from
+# the workspace manifest; the rest are files those jobs read directly.
+[class.rust]
+cargo = ["Cargo.toml"]
+hand = [
+  "requirements.yaml",                    # cargo-kiln validate/verify
+  "safety/unsafe-allowlist.yaml",         # kiln-build-core/tests/unsafe_policy.rs
+  "safety/cm-wast-baseline.txt",
+  "safety/wast-conformance-baseline.txt",
+  "deny.toml", "tool-versions.yaml", "allowed-unsafe.yaml",
+  ".clippy.toml", "rustfmt.toml",
+  "tests/", "external/", "examples/", "tools/", "scripts/",
+  "benchmarks/", "bindings/",
+]
+
+[workflows]
+required_contexts = ".github/required-contexts.txt"
+
+[workflows.job_outputs]
+# HAND-MAINTAINED: required job -> the classifier outputs its `if:` may read.
+"Code Quality Checks" = ["rust"]
+"Core Tests, Analysis & Coverage" = ["rust"]
+"SCORE-Inspired Safety Verification" = ["rust"]
+"Static musl build (SR-68)" = ["rust"]
