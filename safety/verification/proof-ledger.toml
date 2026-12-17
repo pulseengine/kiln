@@ -5,7 +5,11 @@
 # - a harness or narrowing site without a row, or a stale row, fails;
 # - against the base commit's ledger, no narrowing count, no total, and no
 #   [scan].exclude entry may grow, and no floor harness may leave its floor;
-# - every [[floor]] harness must report VERIFICATION:- SUCCESSFUL in cargo kani.
+# - every [[floor]] harness must report VERIFICATION:- SUCCESSFUL in cargo kani;
+# - every [[floor]] harness must have at least one kani::cover, and each cover
+#   must be SATISFIED. Kani reports SUCCESSFUL for a harness whose assumptions
+#   exclude every input, so the cover is the witness that the proof is not
+#   vacuous (owner decision D-20261217-spec-cover).
 #
 # Baseline measured 2026-11-25 with kani 0.68.0 (CBMC 6.11): 4 of 110 harness
 # markers verify. Each other row says why it does not run.

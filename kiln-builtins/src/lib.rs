@@ -811,5 +811,7 @@ mod proofs {
         PLATFORM.store(core::ptr::null_mut(), Ordering::SeqCst);
         let idx: u32 = kani::any();
         assert_eq!(__meld_dispatch_import(idx), 0);
+        // Witness: the largest index reaches the call and returns.
+        kani::cover!(idx == u32::MAX, "the highest import index is dispatched");
     }
 }

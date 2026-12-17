@@ -311,39 +311,79 @@ impl Ledger {
     }
 }
 
-/// Parse `cargo kani` output: harness name -> verified.
+/// One harness's result in a `cargo kani` log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessLog {
+    /// An exact `VERIFICATION:- SUCCESSFUL` line and no `VERIFICATION:- FAILED`.
+    pub verified: bool,
+    /// Each `kani::cover` check as (description, status). Kani reports
+    /// SATISFIED, UNSATISFIABLE or UNREACHABLE, and an UNSATISFIABLE or
+    /// UNREACHABLE cover still ends in `VERIFICATION:- SUCCESSFUL`.
+    pub covers: Vec<(String, String)>,
+}
+
+/// Parse `cargo kani` output: harness name -> its result.
 ///
 /// A harness is verified only if its section has an exact
 /// `VERIFICATION:- SUCCESSFUL` line and no `VERIFICATION:- FAILED` line, and it
 /// was checked only once (a second `Checking harness` for the same name with a
-/// failure keeps it failed).
-pub fn parse_kani_log(text: &str) -> BTreeMap<String, bool> {
-    let mut success: BTreeMap<String, bool> = BTreeMap::new();
+/// failure keeps it failed). A cover is a `Check N: <harness>.cover.K` entry;
+/// its `- Status:` and `- Description:` lines follow it.
+pub fn parse_kani_log(text: &str) -> BTreeMap<String, HarnessLog> {
+    let mut out: BTreeMap<String, HarnessLog> = BTreeMap::new();
     let mut failed: BTreeSet<String> = BTreeSet::new();
     let mut current: Option<String> = None;
+    // (status, description) of the cover check being read.
+    let mut cover: Option<(Option<String>, Option<String>)> = None;
+    let flush = |out: &mut BTreeMap<String, HarnessLog>,
+                 current: &Option<String>,
+                 cover: &mut Option<(Option<String>, Option<String>)>| {
+        if let (Some(name), Some((status, desc))) = (current, cover.take()) {
+            out.entry(name.clone()).or_default().covers.push((
+                desc.unwrap_or_default(),
+                status.unwrap_or_else(|| "NO STATUS".to_string()),
+            ));
+        }
+    };
     for line in text.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Checking harness ") {
+            flush(&mut out, &current, &mut cover);
             let name = rest.trim().trim_end_matches('.').trim().to_string();
-            success.entry(name.clone()).or_insert(false);
+            out.entry(name.clone()).or_default();
             current = Some(name);
+        } else if t.starts_with("Check ") && t.contains(": ") {
+            flush(&mut out, &current, &mut cover);
+            if t.contains(".cover.") {
+                cover = Some((None, None));
+            }
+        } else if let Some(s) = t.strip_prefix("- Status: ") {
+            if let Some((status, _)) = cover.as_mut() {
+                *status = Some(s.trim().to_string());
+            }
+        } else if let Some(d) = t.strip_prefix("- Description: ") {
+            if let Some((_, desc)) = cover.as_mut() {
+                *desc = Some(d.trim().trim_matches('"').to_string());
+            }
         } else if t == "VERIFICATION:- SUCCESSFUL" {
+            flush(&mut out, &current, &mut cover);
             if let Some(name) = &current {
-                success.insert(name.clone(), true);
+                out.entry(name.clone()).or_default().verified = true;
             }
         } else if t == "VERIFICATION:- FAILED" {
+            flush(&mut out, &current, &mut cover);
             if let Some(name) = &current {
                 failed.insert(name.clone());
             }
         }
     }
-    success
-        .into_iter()
-        .map(|(name, ok)| {
-            let ok = ok && !failed.contains(&name);
-            (name, ok)
-        })
-        .collect()
+    flush(&mut out, &current, &mut cover);
+    for name in &failed {
+        if let Some(h) = out.get_mut(name) {
+            h.verified = false;
+        }
+    }
+    out
 }
 
 /// Outcome of `check`.
@@ -390,7 +430,7 @@ pub fn check_ledger(
     ledger: &Ledger,
     scan: &ScanResult,
     base: Option<&Ledger>,
-    logs: Option<&BTreeMap<String, BTreeMap<String, bool>>>,
+    logs: Option<&BTreeMap<String, BTreeMap<String, HarnessLog>>>,
 ) -> CheckReport {
     let mut r = CheckReport {
         harnesses: scan.harnesses.len(),
@@ -566,8 +606,27 @@ pub fn check_ledger(
             };
             for n in &f.harnesses {
                 match log.get(n) {
-                    Some(true) => {},
-                    Some(false) => r.violations.push(format!(
+                    Some(h) if h.verified => {
+                        // Rule 7: a verified floor harness must show that its
+                        // preconditions can hold. Kani verifies a harness whose
+                        // assumptions exclude every input, so a SUCCESSFUL verdict
+                        // alone can be vacuous; a SATISFIED cover is the witness.
+                        if h.covers.is_empty() {
+                            r.violations.push(format!(
+                                "floor harness has no cover: package {} harness {n} reports no kani::cover check",
+                                f.package
+                            ));
+                        }
+                        for (desc, status) in &h.covers {
+                            if status != "SATISFIED" {
+                                r.violations.push(format!(
+                                    "floor harness cover not satisfied: package {} harness {n} cover \"{desc}\" is {status}",
+                                    f.package
+                                ));
+                            }
+                        }
+                    },
+                    Some(_) => r.violations.push(format!(
                         "floor harness failed: package {} harness {n} did not report VERIFICATION SUCCESSFUL",
                         f.package
                     )),
@@ -881,17 +940,101 @@ count = 1
                    Checking harness m::bad...\nVERIFICATION:- FAILED\n\
                    Checking harness m::none...\n";
         let m = parse_kani_log(log);
-        assert_eq!(m["m::h"], true);
-        assert_eq!(m["m::bad"], false);
-        assert_eq!(m["m::none"], false);
+        assert!(m["m::h"].verified);
+        assert!(!m["m::bad"].verified);
+        assert!(!m["m::none"].verified);
 
         // Only the exact verdict line counts, and a failure for a harness wins.
         let tricky = "Checking harness m::a...\nnot VERIFICATION:- SUCCESSFUL here\n\
                       Checking harness m::b...\nVERIFICATION:- SUCCESSFUL\n\
                       Checking harness m::b...\nVERIFICATION:- FAILED\n";
         let m = parse_kani_log(tricky);
-        assert_eq!(m["m::a"], false);
-        assert_eq!(m["m::b"], false);
+        assert!(!m["m::a"].verified);
+        assert!(!m["m::b"].verified);
+    }
+
+    /// Kani 0.68.0 output for one harness, as captured from a probe crate:
+    /// a cover check, then an assertion check, then the verdict.
+    fn kani_section(harness: &str, cover: Option<(&str, &str)>) -> String {
+        let mut s = format!("Checking harness {harness}...\nRESULTS:\n");
+        let mut n = 1;
+        if let Some((status, desc)) = cover {
+            s.push_str(&format!(
+                "Check {n}: {harness}.cover.1\n\t - Status: {status}\n\t - Description: \"{desc}\"\n\n"
+            ));
+            n += 1;
+        }
+        s.push_str(&format!(
+            "Check {n}: {harness}.assertion.1\n\t - Status: SUCCESS\n\t - Description: \"assertion failed: x\"\n\n\
+             VERIFICATION:- SUCCESSFUL\n"
+        ));
+        s
+    }
+
+    #[test]
+    fn kani_log_parse_cover_statuses() {
+        let log = [
+            kani_section("m::sat", Some(("SATISFIED", "x is three"))),
+            kani_section("m::unsat", Some(("UNSATISFIABLE", "x below five"))),
+            kani_section("m::unreach", Some(("UNREACHABLE", "after assume"))),
+            kani_section("m::none", None),
+        ]
+        .concat();
+        let m = parse_kani_log(&log);
+        // Kani reports every one of these as VERIFICATION:- SUCCESSFUL.
+        for h in ["m::sat", "m::unsat", "m::unreach", "m::none"] {
+            assert!(m[h].verified, "{h}");
+        }
+        assert_eq!(
+            m["m::sat"].covers,
+            vec![("x is three".to_string(), "SATISFIED".to_string())]
+        );
+        assert_eq!(
+            m["m::unsat"].covers,
+            vec![("x below five".to_string(), "UNSATISFIABLE".to_string())]
+        );
+        assert_eq!(
+            m["m::unreach"].covers,
+            vec![("after assume".to_string(), "UNREACHABLE".to_string())]
+        );
+        // The assertion check is not a cover.
+        assert!(m["m::none"].covers.is_empty());
+    }
+
+    #[test]
+    fn rule7_floor_harness_needs_a_satisfied_cover() {
+        let ledger = Ledger::parse(GOOD).expect("ledger");
+        let scan = good_scan();
+        let check = |section: String| {
+            let mut logs = BTreeMap::new();
+            logs.insert("p".to_string(), parse_kani_log(&section));
+            check_ledger(&ledger, &scan, None, Some(&logs)).violations
+        };
+
+        let v = check(kani_section("m::h", Some(("SATISFIED", "reached"))));
+        assert!(v.is_empty(), "{v:?}");
+
+        let v = check(kani_section("m::h", None));
+        assert!(
+            v.iter().any(|l| l.contains("floor harness has no cover")),
+            "{v:?}"
+        );
+
+        let v = check(kani_section("m::h", Some(("UNSATISFIABLE", "reached"))));
+        assert!(
+            v.iter()
+                .any(|l| l.contains("floor harness cover not satisfied")
+                    && l.contains("UNSATISFIABLE")),
+            "{v:?}"
+        );
+
+        let v = check(kani_section("m::h", Some(("UNREACHABLE", "reached"))));
+        assert!(
+            v.iter()
+                .any(|l| l.contains("floor harness cover not satisfied")
+                    && l.contains("UNREACHABLE")),
+            "{v:?}"
+        );
     }
 
     #[test]
@@ -901,7 +1044,7 @@ count = 1
         let mut logs = BTreeMap::new();
         logs.insert(
             "p".to_string(),
-            parse_kani_log("Checking harness m::h...\nVERIFICATION:- SUCCESSFUL\n"),
+            parse_kani_log(&kani_section("m::h", Some(("SATISFIED", "reached")))),
         );
         let r = check_ledger(&ledger, &scan, None, Some(&logs));
         assert!(r.violations.is_empty(), "{:?}", r.violations);
