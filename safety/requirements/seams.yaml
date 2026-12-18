@@ -1,0 +1,47 @@
+# kiln's seam store: interface requirements whose provider is kiln. Each
+# artifact carries one fenced `seam` block that seam-check reads
+# (pulseengine.eu seam-stores.txt lists this file).
+artifacts:
+
+  - id: SR-135
+    type: requirement
+    title: Each synth object linked into a gale image calls only the host functions its import grant lists; kiln refuses the link otherwise
+    status: approved
+    category: interface
+    tags: [seam, capability, kiln-builtins, synth, gale]
+    description: |
+      Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. No release yet (card bce439). No code until the block below says decided. The option is the owner's to choose, through a factory-notice card. Verified by: seam-check --party pulseengine/kiln exits 0 on this block; once an option is decided, a link of a synth object that calls an ungranted host function is refused and a granted one links.
+      ```seam
+      format: 1
+      seam: kiln-synth/builtins-import-grants
+      kind: hal
+      status: options
+      provider:
+        repo: pulseengine/kiln
+        promise: "kiln defines a per-module import grant file (the host functions a module may call, by wasm module and field) and a checker that refuses a gale image link when a synth object calls a host function its grant does not list; kiln-builtins exports host functions only under the names the grant uses"
+      consumers:
+        - repo: pulseengine/synth
+          binding: "a synth relocatable object calls a host import only as a direct BL to an SHN_UNDEF symbol named by the import's field, never through __meld_dispatch_import, and an import that is not called emits no symbol (embedder-abi-relocatable-arm.md, RQ-91-NAMECOLL)"
+        - repo: pulseengine/gale
+          binding: "the gale image build supplies one grant file per linked synth object and runs kiln's grant checker before the final link"
+      interface:
+        - kind: file
+          path: kiln-builtins/src/lib.rs
+          symbols: ["pub unsafe extern \"C\" fn __kiln_init("]
+      options:
+        - {id: link-undef, summary: "kiln's checker reads each object's SHN_UNDEF symbols as its called imports and compares them with that object's grant, keyed by field symbol; no synth change"}
+        - {id: imports-section, summary: "synth also emits a .synth.imports section listing (module, field, symbol) per called import; the checker reads it, cross-checks it against the SHN_UNDEF set, and grants are keyed by module and field, so interface versions such as @0.2.12 are distinguishable"}
+        - {id: runtime-context, summary: "each module gets its own Platform table at runtime, passed in a context register that synth loads per call; checks happen per call in kiln-builtins"}
+      recommendation: link-undef
+      open_questions:
+        - {q: "does any fused module meld produces for gale call two imports with the same field from different wasm modules (synth refuses those today, which would force imports-section)", owner: pulseengine/synth}
+        - {q: "who signs a grant file, and is it covered by the SR-134 grant signature", owner: pulseengine/kiln}
+        - {q: "where gale's build runs the checker (cmake step or west extension)", owner: pulseengine/gale}
+      ```
+    links:
+      - type: traces-to
+        target: SR-134
+    provenance:
+      created-by: ai
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T07:30:00Z
