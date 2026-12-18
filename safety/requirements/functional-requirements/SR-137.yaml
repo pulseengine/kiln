@@ -1,0 +1,16 @@
+artifacts:
+
+  - id: SR-137
+    type: requirement
+    title: CI reports the flash and RAM of a linked gale image that contains kiln-builtins
+    status: approved
+    release: v0.11.0
+    description: "Owner-approved item (3) of card cc6469, assigned to v0.11.0 by the owner on card bce439 (2026-12-18). NOT MEASURED YET: kiln has no flash or RAM figure for the embedded path; sizing the kiln-builtins rlib alone was tried on 2026-12-18 and gave no number. REQUIRED: (1) CI links a gale image holding kiln-builtins and at least one synth-compiled module, for one named board. (2) It reports flash and static RAM for the whole image and the part attributable to kiln-builtins, taken from the linked image and its map file, not from an rlib or an object file. (3) The report names the board, the target triple, the module and the versions of gale, synth and kiln, so two figures can be compared. (4) A failed link or a missing map file fails the job; it never reports zero. LIMIT: the figure is static. It does not include stack depth or heap use at run time. OPEN: which image gale provides and where it comes from (asked of gale). Verified by: the job green on main with the figure in its report; a build with kiln-builtins left out fails the job; a static array of known size added to kiln-builtins moves the RAM figure by that size."
+    tags: [size, flash, ram, gale, kiln-builtins, synth]
+    links:
+      - type: traces-to
+        target: SR-135
+    provenance:
+      created-by: ai
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T13:30:00Z
