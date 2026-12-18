@@ -10,7 +10,7 @@ artifacts:
     category: interface
     tags: [seam, capability, kiln-builtins, synth, gale]
     description: |
-      Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. No release yet (card bce439). No code until the block below says decided. The option is the owner's to choose, through a factory-notice card. Verified by: seam-check --party pulseengine/kiln exits 0 on this block; once an option is decided, a link of a synth object that calls an ungranted host function is refused and a granted one links.
+      Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. No release yet (card bce439). No code until the block below says decided. The option is the owner's to choose, through factory-notice card 6b84c2. Verified by: seam-check --party pulseengine/kiln exits 0 on this block; once an option is decided, a link of a synth object that calls an ungranted host function is refused and a granted one links.
       ```seam
       format: 1
       seam: kiln-synth/builtins-import-grants
@@ -21,7 +21,7 @@ artifacts:
         promise: "kiln defines a per-module import grant file (the host functions a module may call, by wasm module and field) and a checker that refuses a gale image link when a synth object calls a host function its grant does not list; kiln-builtins exports host functions only under the names the grant uses"
       consumers:
         - repo: pulseengine/synth
-          binding: "a synth relocatable object calls a host import only as a direct BL to an SHN_UNDEF symbol named by the import's field, never through __meld_dispatch_import, and an import that is not called emits no symbol (embedder-abi-relocatable-arm.md, RQ-91-NAMECOLL)"
+          binding: "measured by synth on 0.92.0 (main 1b4db938) on Thumb-2, A32, RV32 and AArch64: a directly called import is one SHN_UNDEF symbol named by the bare field (never module- or version-qualified), reached by R_ARM_THM_CALL, R_ARM_CALL, R_RISCV_CALL_PLT or R_AARCH64_CALL26; no object references __meld_dispatch_import; an uncalled import emits no symbol. An import reached only through a funcref table has no symbol on ARM (the embedder fills the slot), an UND symbol via R_AARCH64_JUMP26 on AArch64, and is refused on RV32. The only non-import undefined symbols are __aeabi_l2f, __aeabi_ul2f, __aeabi_f2lz and __aeabi_f2ulz on cortex-m4f; none on RV32 or AArch64. Two called imports with one field from different modules are refused (RQ-91-NAMECOLL)"
         - repo: pulseengine/gale
           binding: "the gale image build supplies one grant file per linked synth object and runs kiln's grant checker before the final link"
       interface:
@@ -29,12 +29,13 @@ artifacts:
           path: kiln-builtins/src/lib.rs
           symbols: ["pub unsafe extern \"C\" fn __kiln_init("]
       options:
-        - {id: link-undef, summary: "kiln's checker reads each object's SHN_UNDEF symbols as its called imports and compares them with that object's grant, keyed by field symbol; no synth change"}
-        - {id: imports-section, summary: "synth also emits a .synth.imports section listing (module, field, symbol) per called import; the checker reads it, cross-checks it against the SHN_UNDEF set, and grants are keyed by module and field, so interface versions such as @0.2.12 are distinguishable"}
+        - {id: imports-section, summary: "synth emits a .synth.imports section listing (module, field, symbol) for every import it can reach, table-reached ones included; the checker requires the UND set within that list and the list within the grant, keyed by module and field, so interface versions stay distinct"}
+        - {id: link-undef, summary: "kiln's checker reads each object's SHN_UNDEF symbols, minus synth's pinned helper list, as its imports and compares them with a grant keyed by bare field; no synth codegen change; unsound on ARM for imports reached only through a funcref table"}
+        - {id: link-undef-no-tables, summary: "as link-undef, and synth refuses, behind a flag gale's build sets, any import placed in a funcref table, so every reachable import has a symbol; grants stay keyed by bare field"}
         - {id: runtime-context, summary: "each module gets its own Platform table at runtime, passed in a context register that synth loads per call; checks happen per call in kiln-builtins"}
-      recommendation: link-undef
+      recommendation: imports-section
       open_questions:
-        - {q: "does any fused module meld produces for gale call two imports with the same field from different wasm modules (synth refuses those today, which would force imports-section)", owner: pulseengine/synth}
+        - {q: "does any gale image put a host function into a funcref table, or need different grants for two versions or modules of one field name (if neither, link-undef-no-tables suffices)", owner: pulseengine/gale}
         - {q: "who signs a grant file, and is it covered by the SR-134 grant signature", owner: pulseengine/kiln}
         - {q: "where gale's build runs the checker (cmake step or west extension)", owner: pulseengine/gale}
       ```
