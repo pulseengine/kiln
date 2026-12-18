@@ -12,6 +12,11 @@ artifacts:
     tags: [seam, capability, kiln-builtins, synth, gale]
     description: |
       Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. Assigned to v0.11.0 by the owner on card bce439 (2026-12-18). The owner chose imports-section on card 6b84c2 (2026-12-18). Verified by: seam-check --party pulseengine/kiln exits 0 on this block; a link of a synth object that calls an ungranted host function is refused and a granted one links; an object without a .synth.imports section is refused; an object with an undefined symbol that is neither in its section nor one of synth's pinned helpers is refused.
+
+      SECTION LAYOUT, .synth.imports version 1 (proposed by synth, agreed between the kiln and synth sessions 2026-12-18; no synth release emits it yet). SHT_PROGBITS, sh_flags 0, sh_addralign 4, no symbols or relocations into it, all integers little-endian. One blob per synth object. Header, 24 bytes: 0 magic "SYIM"; 4 version u16 = 1; 6 flags u16 = 0; 8 total_len u32, the whole blob, a multiple of 4; 12 count u32; 16 str_off u32, from blob start; 20 str_len u32. Entries, 32 bytes each from offset 24, ascending by import_index: 0 import_index u32; 4 module_off u32; 8 module_len u32; 12 field_off u32; 16 field_len u32; 20 symbol_off u32; 24 symbol_len u32 (0 = no symbol); 28 reach u32 (bit0 called directly, bit1 placed in a funcref table, bit2 an undefined symbol exists, bit3 referenced any other way). Names are UTF-8 in the string area without a terminator. synth lists every function import the object can reach by any route, and a module that reaches none still carries a blob with count 0. On synth 0.92.0 every route except a direct call, an active element segment and a re-export is refused at compile time; a re-exported import is listed with bit3.
+
+      CHECKER RULES. A grant entry names the wasm module, the field and optionally the final link symbol; gale renames import symbols with objcopy after synth has run, so the symbol in the section can be out of date. (1) Exactly one blob per object; the check runs on each object before any ld -r. (2) Every listed import is in the grant. (3) Bit2 is set if and only if symbol_len > 0; for each bit2 entry the grant's symbol, or the section's when the grant names none, is undefined in the object. (4) Every undefined symbol belongs to a listed import under rule 3 or is one of synth's four __aeabi helpers, which are allowed on cortex-m4f only. (5) An unknown version, non-zero flags, undefined reach bits, reach 0, an import_index not strictly ascending, an out-of-range offset or length, or invalid UTF-8 is refused. There is no lenient mode: no gale image build runs the checker until a synth release emits the section. The checker is a command-line tool that takes object and grant-file pairs and exits non-zero on any refusal. LIMIT: on ARM an import reached only through a table has no symbol, so for it the check rests on synth's listing and on the embedder filling the slot with the granted function.
+
       ```seam
       format: 1
       seam: kiln-synth/builtins-import-grants
@@ -24,7 +29,7 @@ artifacts:
         - repo: pulseengine/synth
           binding: "measured by synth on 0.92.0 (main 1b4db938) on Thumb-2, A32, RV32 and AArch64: a directly called import is one SHN_UNDEF symbol named by the bare field (never module- or version-qualified), reached by R_ARM_THM_CALL, R_ARM_CALL, R_RISCV_CALL_PLT or R_AARCH64_CALL26; no object references __meld_dispatch_import; an uncalled import emits no symbol. An import reached only through a funcref table has no symbol on ARM (the embedder fills the slot), an UND symbol via R_AARCH64_JUMP26 on AArch64, and is refused on RV32. The only non-import undefined symbols are __aeabi_l2f, __aeabi_ul2f, __aeabi_f2lz and __aeabi_f2ulz on cortex-m4f; none on RV32 or AArch64. Two called imports with one field from different modules are refused (RQ-91-NAMECOLL)"
         - repo: pulseengine/gale
-          binding: "the gale image build supplies one grant file per linked synth object and runs kiln's grant checker before the final link"
+          binding: "the gale image build supplies one grant file per linked synth object (an image can link several) and runs kiln's grant checker before the final link: a cmake step between synth compile and ar, or for prebuilt objects a custom command the library depends on; gust runs it from build.rs or xtask"
       interface:
         - kind: file
           path: kiln-builtins/src/lib.rs
@@ -42,9 +47,8 @@ artifacts:
           date: "2026-12-18"
           ref: "factory-notice card 20261218T075021-6b84c2"
       open_questions:
-        - {q: "the byte layout and version field of .synth.imports, and from which synth release it is emitted on all four backends", owner: pulseengine/synth}
+        - {q: "which synth release emits .synth.imports version 1 on all four backends", owner: pulseengine/synth}
         - {q: "who signs a grant file, and is it covered by the SR-134 grant signature", owner: pulseengine/kiln}
-        - {q: "where gale's build runs the checker (cmake step or west extension)", owner: pulseengine/gale}
       ```
     links:
       - type: traces-to
