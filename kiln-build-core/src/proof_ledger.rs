@@ -1064,6 +1064,36 @@ count = 1
         assert!(r.violations.iter().any(|l| l.contains("missing kani log")));
     }
 
+    /// A Kani log cut off before the harness's verdict line (a killed job, a
+    /// full disk) fails the floor check even when the cover it did print is
+    /// SATISFIED: a cover status is not a verdict.
+    #[test]
+    fn rule6_truncated_log_without_verdict_fails() {
+        let ledger = Ledger::parse(GOOD).expect("ledger");
+        let scan = good_scan();
+        let full = kani_section("m::h", Some(("SATISFIED", "reached")));
+        let cut_after = |marker: &str| {
+            let end = full.find(marker).expect("marker") + marker.len();
+            full[..end].to_string()
+        };
+        for truncated in [
+            cut_after("Check 1: m::h.cover.1\n"),
+            cut_after("\t - Status: SATISFIED\n"),
+        ] {
+            assert!(!truncated.contains("VERIFICATION"), "{truncated}");
+            let mut logs = BTreeMap::new();
+            logs.insert("p".to_string(), parse_kani_log(&truncated));
+            let r = check_ledger(&ledger, &scan, None, Some(&logs));
+            assert!(
+                r.violations
+                    .iter()
+                    .any(|l| l.contains("floor harness failed: package p harness m::h")),
+                "{truncated:?} gave {:?}",
+                r.violations
+            );
+        }
+    }
+
     #[test]
     fn scan_root_skips_dirs_and_excludes() {
         let dir = tempfile::tempdir().expect("tempdir");
