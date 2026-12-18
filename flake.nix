@@ -37,9 +37,9 @@
             # Pinned Rust toolchain (1.86.0 + clippy/rustfmt/rust-src)
             rustToolchain
 
-            # WebAssembly tooling — differential testing against wasmtime and
-            # component/module validation with wasm-tools.
-            pkgs.wasmtime
+            # WebAssembly tooling: component/module validation with wasm-tools.
+            # wasmtime is not taken from nixpkgs; it comes from the covalent
+            # layer pinned in varve.toml (`varve run wasmtime`).
             pkgs.wasm-tools
 
             # Release/supply-chain tooling (matches .github/workflows/release.yml):
@@ -68,7 +68,6 @@
             echo "kiln dev shell (reproducible toolchain via Nix)"
             echo "  rust:    $(rustc --version)"
             echo "  cargo:   $(cargo --version)"
-            echo "  wasmtime: $(wasmtime --version 2>/dev/null)"
             echo "  cosign:  $(cosign version 2>/dev/null | head -1)"
             echo ""
             echo "  build the unified tool with: cargo install --path cargo-kiln"
