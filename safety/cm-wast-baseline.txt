@@ -23,7 +23,7 @@ fail	test/async/during-sync-call-exclusive-resume.wast
 fail	test/async/during-sync-call-may-block-if-other-ready-threads.wast
 fail	test/async/during-sync-call-no-sibling-resume.wast
 fail	test/async/during-sync-scheduling-candidates.wast
-refused-at-fuse	test/async/empty-wait.wast
+fail	test/async/empty-wait.wast
 refused-at-fuse	test/async/forward.wast
 fail	test/async/future-completion-order.wast
 fail	test/async/futures-must-write.wast
@@ -33,7 +33,7 @@ refused-at-fuse	test/async/passing-resources.wast
 fail	test/async/reentrance.wast
 fail	test/async/same-component-stream-future.wast
 fail	test/async/self-switch-traps.wast
-refused-at-fuse	test/async/switch-to-ready-callback.wast
+fail	test/async/switch-to-ready-callback.wast
 refused-at-fuse	test/async/sync-barges-in.wast
 refused-at-fuse	test/async/sync-streams.wast
 fail	test/async/trap-if-block-and-sync.wast
@@ -64,7 +64,6 @@ refused-at-fuse	test/validation/max-value-size.wast
 refused-at-fuse	test/validation/outer-alias.wast
 refused-at-fuse	test/validation/resources.wast
 refused-at-fuse	test/validation/version-suffix.wast
-fail	test/values/alignment.wast
 fail	test/values/concat.wast
 fail	test/values/numerics.wast
 fail	test/values/post-return.wast
