@@ -1,0 +1,16 @@
+artifacts:
+
+  - id: SR-136
+    type: requirement
+    title: A nightly CI job checks kiln's bounded collections and kiln-builtins with Flux, and every function exempted from the check is listed with its reason in the proof ledger
+    status: approved
+    release: v0.11.0
+    description: "Owner-approved item (1) of card cc6469, assigned to v0.11.0 by the owner on card bce439 (2026-12-18). Scope: kiln-foundation/src/collections (47 functions containing unsafe on main 037fb8f1) and kiln-builtins (6). The rest of kiln is out of scope. BASELINE (2026-12-18, Flux 94a22733 on nightly-2026-11-23 with Z3 4.15.3, kiln-foundation without annotations, 43 s): 133 errors, of which 124 are refinement errors (59 possible out-of-bounds accesses, 42 possible underflows, 20 possible remainders by zero, 2 possible divisions by zero, 1 other), 3 are raw-pointer dereferences Flux does not support and 6 are internal errors on unsized casts. 69 of the 133 are in the collections (static_vec 36, static_map 26, static_queue 7). These are obligations Flux could not discharge without specifications, not confirmed defects. kiln-builtins has not been measured. REQUIRED: (1) the job runs nightly and is not a required check on pull requests; its Flux revision, nightly toolchain and solver version are pinned. (2) The job fails on any Flux error in scope. (3) A function Flux does not check is marked trusted in the source and listed in the proof ledger (SR-121) with one reason: ICE, ABORT, TIMEOUT, ASSUMED or BUG. The ledger check fails on a trusted function with no entry, and on an entry whose function is no longer trusted. (4) The job reports how many functions in scope were checked and how many trusted, and fails when it checked none. LIMIT: a Flux pass covers the written specifications in the pinned configuration; it says nothing about trusted functions or about code outside the scope. Verified by: the nightly job green on main with its checked and trusted counts; a seeded out-of-bounds access in a checked function turns it red; a trusted function removed from the ledger turns the ledger check red."
+    tags: [flux, proof-ledger, unsafe, nightly]
+    links:
+      - type: refines
+        target: SR-121
+    provenance:
+      created-by: ai
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T13:30:00Z

@@ -7,15 +7,16 @@ artifacts:
     type: requirement
     title: Each synth object linked into a gale image calls only the host functions its import grant lists; kiln refuses the link otherwise
     status: approved
+    release: v0.11.0
     category: interface
     tags: [seam, capability, kiln-builtins, synth, gale]
     description: |
-      Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. No release yet (card bce439). No code until the block below says decided. The option is the owner's to choose, through factory-notice card 6b84c2. Verified by: seam-check --party pulseengine/kiln exits 0 on this block; once an option is decided, a link of a synth object that calls an ungranted host function is refused and a granted one links.
+      Owner-approved item (2) of card cc6469 (2026-12-18, relayed by the coordinator and CONFIRMED after kiln's readback): per-module import grants on the kiln-builtins path, checked before a gale image is linked, as SURE-VM does at install time. Assigned to v0.11.0 by the owner on card bce439 (2026-12-18). The owner chose imports-section on card 6b84c2 (2026-12-18). Verified by: seam-check --party pulseengine/kiln exits 0 on this block; a link of a synth object that calls an ungranted host function is refused and a granted one links; an object without a .synth.imports section is refused; an object with an undefined symbol that is neither in its section nor one of synth's pinned helpers is refused.
       ```seam
       format: 1
       seam: kiln-synth/builtins-import-grants
       kind: hal
-      status: options
+      status: decided
       provider:
         repo: pulseengine/kiln
         promise: "kiln defines a per-module import grant file (the host functions a module may call, by wasm module and field) and a checker that refuses a gale image link when a synth object calls a host function its grant does not list; kiln-builtins exports host functions only under the names the grant uses"
@@ -34,8 +35,14 @@ artifacts:
         - {id: link-undef-no-tables, summary: "as link-undef, and synth refuses, behind a flag gale's build sets, any import placed in a funcref table, so every reachable import has a symbol; grants stay keyed by bare field"}
         - {id: runtime-context, summary: "each module gets its own Platform table at runtime, passed in a context register that synth loads per call; checks happen per call in kiln-builtins"}
       recommendation: imports-section
+      decisions:
+        - summary: "synth lists every reachable import in a .synth.imports section; kiln's checker compares that list with the grant and with the object's undefined symbols"
+          option: imports-section
+          decided_by: "kiln owner"
+          date: "2026-12-18"
+          ref: "factory-notice card 20261218T075021-6b84c2"
       open_questions:
-        - {q: "does any gale image put a host function into a funcref table, or need different grants for two versions or modules of one field name (if neither, link-undef-no-tables suffices)", owner: pulseengine/gale}
+        - {q: "the byte layout and version field of .synth.imports, and from which synth release it is emitted on all four backends", owner: pulseengine/synth}
         - {q: "who signs a grant file, and is it covered by the SR-134 grant signature", owner: pulseengine/kiln}
         - {q: "where gale's build runs the checker (cmake step or west extension)", owner: pulseengine/gale}
       ```
