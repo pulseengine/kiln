@@ -398,12 +398,8 @@ impl<T, const N: usize> StaticVec<T, N> {
     #[inline]
     #[must_use]
     pub fn iter_mut(&mut self) -> StaticVecIterMut<'_, T, N> {
-        let len = self.len;
         StaticVecIterMut {
-            vec: self as *mut Self,
-            index: 0,
-            end: len,
-            _marker: PhantomData,
+            inner: self.as_mut_slice().iter_mut(),
         }
     }
 
@@ -1111,9 +1107,7 @@ impl<T, const N: usize> core::ops::Index<core::ops::Range<usize>> for StaticVec<
     fn index(&self, range: core::ops::Range<usize>) -> &Self::Output {
         assert!(range.start <= range.end, "range start must be <= end");
         assert!(range.end <= self.len, "range end out of bounds");
-        unsafe {
-            core::slice::from_raw_parts(self.data[range.start].as_ptr(), range.end - range.start)
-        }
+        &self.as_slice()[range]
     }
 }
 
@@ -1160,12 +1154,11 @@ impl<'a, T, const N: usize> DoubleEndedIterator for StaticVecIter<'a, T, N> {
     }
 }
 
-// Mutable iterator implementation
+// Mutable iterator implementation. It wraps the slice iterator because the
+// items it has handed out stay live: borrowing the whole vector again for a
+// later item would invalidate them.
 pub struct StaticVecIterMut<'a, T, const N: usize> {
-    vec: *mut StaticVec<T, N>,
-    index: usize,
-    end: usize,
-    _marker: PhantomData<&'a mut T>,
+    inner: core::slice::IterMut<'a, T>,
 }
 
 impl<'a, T, const N: usize> Iterator for StaticVecIterMut<'a, T, N> {
@@ -1173,22 +1166,12 @@ impl<'a, T, const N: usize> Iterator for StaticVecIterMut<'a, T, N> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.end {
-            unsafe {
-                let vec = &mut *self.vec;
-                let item = vec.data[self.index].assume_init_mut();
-                self.index += 1;
-                Some(item)
-            }
-        } else {
-            None
-        }
+        self.inner.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.end - self.index;
-        (remaining, Some(remaining))
+        self.inner.size_hint()
     }
 }
 
@@ -1197,16 +1180,7 @@ impl<'a, T, const N: usize> ExactSizeIterator for StaticVecIterMut<'a, T, N> {}
 impl<'a, T, const N: usize> DoubleEndedIterator for StaticVecIterMut<'a, T, N> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.index < self.end {
-            self.end -= 1;
-            unsafe {
-                let vec = &mut *self.vec;
-                let item = vec.data[self.end].assume_init_mut();
-                Some(item)
-            }
-        } else {
-            None
-        }
+        self.inner.next_back()
     }
 }
 
@@ -1515,6 +1489,52 @@ mod tests {
 
         let slice = &vec[3..5];
         assert_eq!(slice, &[4, 5]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_index_empty_at_end() -> Result<()> {
+        // `[T]` accepts `len..len`; a full vector has no element at `len`.
+        let full = StaticVec::<u32, 3>::from_slice(&[1, 2, 3])?;
+        assert!(full[3..3].is_empty());
+
+        let zero_capacity = StaticVec::<u32, 0>::new();
+        assert!(zero_capacity[0..0].is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "range end out of bounds")]
+    fn test_range_index_end_past_len() {
+        let vec = StaticVec::<u32, 4>::from_slice(&[1, 2, 3]).unwrap();
+        let _ = &vec[0..4];
+    }
+
+    #[test]
+    #[should_panic(expected = "range start must be <= end")]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn test_range_index_reversed() {
+        let vec = StaticVec::<u32, 4>::from_slice(&[1, 2, 3]).unwrap();
+        let _ = &vec[2..1];
+    }
+
+    // The aliasing violations this guards against are only visible under Miri.
+    #[test]
+    fn test_iter_mut_items_coexist() -> Result<()> {
+        let mut vec = StaticVec::<u32, 5>::from_slice(&[1, 2, 3, 4])?;
+        let mut iter = vec.iter_mut();
+        let first = iter.next().unwrap();
+        let last = iter.next_back().unwrap();
+        let second = iter.next().unwrap();
+        assert_eq!(iter.len(), 1);
+        core::mem::swap(first, last);
+        *second += 10;
+        assert_eq!(iter.next(), Some(&mut 3));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next_back(), None);
+        assert_eq!(vec.as_slice(), &[4, 12, 3, 1]);
 
         Ok(())
     }

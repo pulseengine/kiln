@@ -826,6 +826,23 @@ mod verification {
 mod tests {
     use super::*;
 
+    // Aliasing violations here would only be visible under Miri.
+    #[test]
+    fn test_iter_mut_items_coexist() -> Result<()> {
+        let mut map = StaticMap::<u32, u32, 4>::new();
+        map.insert(1, 10)?;
+        map.insert(2, 20)?;
+        let mut iter = map.iter_mut();
+        let (first_key, first) = iter.next().unwrap();
+        let (second_key, second) = iter.next().unwrap();
+        core::mem::swap(first, second);
+        assert_eq!((*first_key, *second_key), (1, 2));
+        assert_eq!(map.get(&1), Some(&20));
+        assert_eq!(map.get(&2), Some(&10));
+
+        Ok(())
+    }
+
     #[test]
     fn test_new() {
         let map: StaticMap<&str, u32, 10> = StaticMap::new();
