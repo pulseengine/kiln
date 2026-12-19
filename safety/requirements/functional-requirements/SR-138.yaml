@@ -1,0 +1,17 @@
+artifacts:
+
+  - id: SR-138
+    type: requirement
+    title: kiln's import checker accepts a grant file only with a valid signature from a pinned key
+    status: approved
+    description: "Owner decision review-then-sign on card 20261218T131624-2b1cc7 (2026-12-18): SR-135 ships in v0.11.0 with grant files that are reviewed but not signed, and a signature becomes mandatory once sigil v0.14.0 (wsc-grant) is released. No release assigned yet; the owner assigns one, and kiln writes no code for this before sigil v0.14.0. REQUIRED: (1) The checker refuses an object unless its grant file verifies with sigil's wsc-grant against a pinned key list given to the checker by the image build, never taken from the object or the grant file. (2) Each pinned key carries an alg field, and a signature under another algorithm is refused, as in SR-134. (3) An unsigned grant file is refused, with no option that turns the check off. (4) The signed content covers the whole grant: every module, field and link symbol, and a format version. OPEN: who holds the signing key; whether a grant also names the SHA-256 of the object it is for, which fits prebuilt objects but not objects built in the same run; how gale moves its existing unsigned grant files. Verified by: a grant signed by a pinned key is accepted; an unsigned grant, one signed by an unpinned key, one with a changed symbol and one whose algorithm differs from its key's alg are each refused."
+    tags: [capability, kiln-builtins, gale, sigil, signature]
+    links:
+      - type: refines
+        target: SR-135
+      - type: traces-to
+        target: SR-134
+    provenance:
+      created-by: ai
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T18:25:00Z
