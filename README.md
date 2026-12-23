@@ -39,6 +39,14 @@ A Rust implementation of a WebAssembly runtime with full Component Model and WAS
 
 Kiln bridges the gap between WebAssembly's portability and the strict requirements of safety-critical deployment. It runs on everything from cloud servers to bare-metal Cortex-M targets.
 
+> **Known faults: kiln can give a wrong result for a component.** In kiln v0.3.5 to v0.9.1, `--invoke` on a component with three or more exported functions can run a different function than the one you named, and still exit with code 0. In our test, the second function ran the third one. In rare cases a plain run without `--invoke` is affected too: it can start another function than `run`, or the wrong module when a component refers to its own modules through an outer alias.
+>
+> A second fault affects components with a single exported function too: when a module inside a component computes the starting value of a global from an imported global, kiln uses 0 for the imported one. In files written by hand we also saw kiln pick the wrong function or memory when a component passes them on under new names.
+>
+> Core modules that you start with the `kiln` program are not affected by these two faults. Until a fixed version is out, run components with wasmtime. For simple components, running `meld fuse in.wasm -o out.wasm` first and then `kiln --invoke <name> out.wasm` also works; we tested this with meld 0.73.0 and kiln v0.5.0 to v0.9.1. Compare one result you know. For components with outer aliases, or with functions passed on under new names, use wasmtime.
+>
+> **This is not a complete list.**
+
 ## Quick Start
 
 ```bash
