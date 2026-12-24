@@ -20,6 +20,7 @@ prefixes = [
 [class.rust]
 cargo = ["Cargo.toml"]
 hand = [
+  "Cargo.toml",  # until the next sieve release, see [run_all]
   "requirements.yaml",                    # cargo-kiln validate/verify
   "safety/unsafe-allowlist.yaml",         # kiln-build-core/tests/unsafe_policy.rs
   "safety/cm-wast-baseline.txt",
@@ -39,3 +40,75 @@ required_contexts = ".github/required-contexts.txt"
 "Core Tests, Analysis & Coverage" = ["rust"]
 "SCORE-Inspired Safety Verification" = ["rust"]
 "Static musl build (SR-68)" = ["rust"]
+
+# Until the next sieve release every change runs every job. Cargo.toml is not
+# listed because every class claims it (check-graph needs one such file).
+[run_all]
+prefixes = [
+  "LICENSE",
+  ".cargo/",
+  ".devcontainer/",
+  ".githooks/",
+  ".github/",
+  ".rivet/",
+  "benchmarks/",
+  "bindings/",
+  "cargo-kiln/",
+  "docs/",
+  "examples/",
+  "external/",
+  "kiln-async/",
+  "kiln-build-core/",
+  "kiln-builtins/",
+  "kiln-component/",
+  "kiln-debug/",
+  "kiln-decoder/",
+  "kiln-error/",
+  "kiln-format/",
+  "kiln-foundation/",
+  "kiln-host/",
+  "kiln-instructions/",
+  "kiln-intercept/",
+  "kiln-logging/",
+  "kiln-math/",
+  "kiln-panic/",
+  "kiln-platform/",
+  "kiln-runtime/",
+  "kiln-sync/",
+  "kiln-wasi/",
+  "kilnd/",
+  "safety/",
+  "scripts/",
+  "tests/",
+  "tools/",
+]
+suffixes = [".md"]
+files = [
+  ".clippy.toml",
+  ".editorconfig",
+  ".gitattributes",
+  ".gitignore",
+  ".gitmodules",
+  "BUILD.bazel",
+  "Cargo.lock",
+  "Dockerfile.vxworks",
+  "LICENSE",
+  "MODULE.bazel",
+  "allowed-unsafe.yaml",
+  "claims.yaml",
+  "cliff.toml",
+  "cspell.json",
+  "deny.toml",
+  "feature-model.yaml",
+  "flake.lock",
+  "flake.nix",
+  "memory_budget.toml.example",
+  "requirements.yaml",
+  "rivet.lock",
+  "rivet.yaml",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+  "tool-versions.yaml",
+  "varve-realms.toml",
+  "varve.toml",
+]
