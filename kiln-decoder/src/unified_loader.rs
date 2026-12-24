@@ -149,7 +149,7 @@ impl WasmInfo {
     pub fn require_module_info(&self) -> Result<&ModuleInfo> {
         self.module_info
             .as_ref()
-            .map(|boxed| boxed.as_ref())  // Dereference the Box
+            .map(|boxed| boxed.as_ref()) // Dereference the Box
             .ok_or_else(|| Error::validation_type_mismatch("WASM binary is not a core module"))
     }
 

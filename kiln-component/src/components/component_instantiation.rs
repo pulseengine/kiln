@@ -3524,29 +3524,35 @@ impl ComponentInstance {
             let binary_clone = binary.clone();
             let runtime_module = std::thread::Builder::new()
                 .name(format!("module-loader-{}", idx))
-                .stack_size(16 * 1024 * 1024)  // 16MB stack
+                .stack_size(16 * 1024 * 1024) // 16MB stack
                 .spawn(move || -> Result<kiln_runtime::module::Module> {
                     {
                         let mut module = kiln_runtime::module::Module::new_empty()?;
                         module.load_from_binary(&binary_clone)
                     }
-                        .map_err(|_| Error::new(
+                    .map_err(|_| {
+                        Error::new(
                             kiln_error::ErrorCategory::RuntimeTrap,
                             kiln_error::codes::RUNTIME_ERROR,
-                            "Failed to load module from binary"
-                        ))
+                            "Failed to load module from binary",
+                        )
+                    })
                 })
-                .map_err(|_| Error::new(
-                    kiln_error::ErrorCategory::RuntimeTrap,
-                    kiln_error::codes::RUNTIME_ERROR,
-                    "Failed to spawn module loader thread"
-                ))?
+                .map_err(|_| {
+                    Error::new(
+                        kiln_error::ErrorCategory::RuntimeTrap,
+                        kiln_error::codes::RUNTIME_ERROR,
+                        "Failed to spawn module loader thread",
+                    )
+                })?
                 .join()
-                .map_err(|_| Error::new(
-                    kiln_error::ErrorCategory::RuntimeTrap,
-                    kiln_error::codes::RUNTIME_ERROR,
-                    "Module loader thread panicked"
-                ))??;
+                .map_err(|_| {
+                    Error::new(
+                        kiln_error::ErrorCategory::RuntimeTrap,
+                        kiln_error::codes::RUNTIME_ERROR,
+                        "Module loader thread panicked",
+                    )
+                })??;
 
             instantiated_modules.push(runtime_module);
         }
@@ -4671,21 +4677,22 @@ impl ComponentInstance {
         let binary_clone = module_binary.clone();
         let result = std::thread::Builder::new()
             .name(format!("module-exec-{}", module_index))
-            .stack_size(32 * 1024 * 1024)  // 32MB stack for safety
+            .stack_size(32 * 1024 * 1024) // 32MB stack for safety
             .spawn(move || -> Result<Vec<ComponentValue>> {
-
                 // Load module directly (static method returns Box<Module>)
 
                 let module = {
                     // Create module directly using create_runtime_provider
-                    let provider = kiln_runtime::bounded_runtime_infra::create_runtime_provider().map_err(|e| {
+                    let provider = kiln_runtime::bounded_runtime_infra::create_runtime_provider()
+                        .map_err(|e| {
                         Error::runtime_execution_error("Failed to create runtime provider")
                     })?;
                     let mut m = kiln_runtime::module::Module {
                         types: Vec::new(),
-                        imports: kiln_foundation::bounded_collections::BoundedMap::new(provider.clone()).map_err(|e| {
-                            Error::runtime_execution_error("Failed to create imports")
-                        })?,
+                        imports: kiln_foundation::bounded_collections::BoundedMap::new(
+                            provider.clone(),
+                        )
+                        .map_err(|e| Error::runtime_execution_error("Failed to create imports"))?,
                         import_order: Vec::new(),
                         functions: Vec::new(),
                         tables: Vec::new(),
@@ -4696,7 +4703,10 @@ impl ComponentInstance {
                         resolved_elem_items: Vec::new(),
                         data: Vec::new(),
                         start: None,
-                        custom_sections: kiln_foundation::bounded_collections::BoundedMap::new(provider.clone()).map_err(|e| {
+                        custom_sections: kiln_foundation::bounded_collections::BoundedMap::new(
+                            provider.clone(),
+                        )
+                        .map_err(|e| {
                             Error::runtime_execution_error("Failed to create custom_sections")
                         })?,
                         exports: kiln_runtime::module::ExportMap::new(),
@@ -4718,26 +4728,19 @@ impl ComponentInstance {
                     };
                     m.load_from_binary(&binary_clone)
                 }
-                    .map_err(|e| {
-                        Error::runtime_execution_error("Failed to load module from binary")
-                    })?;
-
+                .map_err(|e| Error::runtime_execution_error("Failed to load module from binary"))?;
 
                 // Execute the function using the runtime engine
-                use kiln_runtime::engine::{CapabilityAwareEngine, CapabilityEngine, EnginePreset};
                 use kiln_foundation::memory_init::MemoryInitializer;
+                use kiln_runtime::engine::{CapabilityAwareEngine, CapabilityEngine, EnginePreset};
 
                 // Initialize memory system
                 MemoryInitializer::initialize()
-                    .map_err(|e| {
-                        Error::runtime_error("Memory initialization failed")
-                    })?;
+                    .map_err(|e| Error::runtime_error("Memory initialization failed"))?;
 
                 // Create execution engine
                 let mut engine = CapabilityAwareEngine::with_preset(EnginePreset::QM)
-                    .map_err(|e| {
-                        Error::runtime_error("Engine creation failed")
-                    })?;
+                    .map_err(|e| Error::runtime_error("Engine creation failed"))?;
 
                 // Register WASI host functions with memory access
 
@@ -4750,26 +4753,28 @@ impl ComponentInstance {
 
                 // Create shared instance state for WASI functions to access memory
                 // We'll populate this after instantiation
-                type InstanceMemory = StdArc<Mutex<Option<StdArc<kiln_runtime::module_instance::ModuleInstance>>>>;
+                type InstanceMemory =
+                    StdArc<Mutex<Option<StdArc<kiln_runtime::module_instance::ModuleInstance>>>>;
                 let instance_memory: InstanceMemory = StdArc::new(Mutex::new(None));
 
                 // Helper to read from WASM memory
                 let read_memory = {
                     let mem = instance_memory.clone();
                     move |ptr: u32, len: u32| -> std::result::Result<Vec<u8>, String> {
-                        let inst_lock = mem
-                            .lock()
-                            .map_err(|_| "Instance memory lock poisoned".to_string())?;
+                        let inst_lock =
+                            mem.lock().map_err(|_| "Instance memory lock poisoned".to_string())?;
                         if let Some(ref inst) = *inst_lock {
                             // Use public API to get memory
                             match inst.memory(0) {
                                 Ok(memory_wrapper) => {
                                     let mut buffer = vec![0u8; len as usize];
-                                    memory_wrapper.0.read(ptr, &mut buffer)
+                                    memory_wrapper
+                                        .0
+                                        .read(ptr, &mut buffer)
                                         .map_err(|e| format!("Memory read error: {:?}", e))?;
                                     Ok(buffer)
-                                }
-                                Err(e) => Err(format!("No memory in instance: {:?}", e))
+                                },
+                                Err(e) => Err(format!("No memory in instance: {:?}", e)),
                             }
                         } else {
                             Err("Instance not initialized".to_string())
@@ -4781,18 +4786,19 @@ impl ComponentInstance {
                 let _write_memory = {
                     let mem = instance_memory.clone();
                     move |ptr: u32, data: &[u8]| -> std::result::Result<(), String> {
-                        let inst_lock = mem
-                            .lock()
-                            .map_err(|_| "Instance memory lock poisoned".to_string())?;
+                        let inst_lock =
+                            mem.lock().map_err(|_| "Instance memory lock poisoned".to_string())?;
                         if let Some(ref inst) = *inst_lock {
                             // Use public API to get memory
                             match inst.memory(0) {
                                 Ok(memory_wrapper) => {
-                                    memory_wrapper.0.write_shared(ptr, data)
+                                    memory_wrapper
+                                        .0
+                                        .write_shared(ptr, data)
                                         .map_err(|e| format!("Memory write error: {:?}", e))?;
                                     Ok(())
-                                }
-                                Err(e) => Err(format!("No memory in instance: {:?}", e))
+                                },
+                                Err(e) => Err(format!("No memory in instance: {:?}", e)),
                             }
                         } else {
                             Err("Instance not initialized".to_string())
@@ -4803,53 +4809,75 @@ impl ComponentInstance {
                 // wasi:cli/environment - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:cli/environment@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-environment",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // Empty list ptr
-                    let _ = engine.register_host_function(&iface, "get-arguments",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // Empty list ptr
-                    let _ = engine.register_host_function(&iface, "initial-cwd",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // None
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "get-environment",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // Empty list ptr
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "get-arguments",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // Empty list ptr
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "initial-cwd",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // None
                 }
 
                 // wasi:cli/exit - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:cli/exit@{}", version);
-                    let _ = engine.register_host_function(&iface, "exit",
-                        |args: &[Value]| {
-                            if let Some(Value::I32(code)) = args.get(0) {
-                            }
-                            Ok(vec![]) // Never returns
-                        });
+                    let _ = engine.register_host_function(&iface, "exit", |args: &[Value]| {
+                        if let Some(Value::I32(code)) = args.get(0) {}
+                        Ok(vec![]) // Never returns
+                    });
                 }
 
                 // wasi:io/poll - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:io/poll@{}", version);
-                    let _ = engine.register_host_function(&iface, "[method]pollable.block",
-                        |_args: &[Value]| Ok(vec![]));
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]pollable.block",
+                        |_args: &[Value]| Ok(vec![]),
+                    );
                 }
 
                 // wasi:io/streams - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:io/streams@{}", version);
-                    let _ = engine.register_host_function(&iface, "[method]input-stream.blocking-read",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)])); // result<tuple<list<u8>, bool>, error>
-                    let _ = engine.register_host_function(&iface, "[resource-drop]input-stream",
-                        |_args: &[Value]| Ok(vec![]));
-                    let _ = engine.register_host_function(&iface, "[method]output-stream.blocking-flush",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]input-stream.blocking-read",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)]),
+                    ); // result<tuple<list<u8>, bool>, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[resource-drop]input-stream",
+                        |_args: &[Value]| Ok(vec![]),
+                    );
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]output-stream.blocking-flush",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
 
                     // blocking-write-and-flush - the critical write function
                     let read_mem = read_memory.clone();
-                    let _ = engine.register_host_function(&iface, "[method]output-stream.blocking-write-and-flush",
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]output-stream.blocking-write-and-flush",
                         {
                             let read_mem = read_mem.clone();
                             move |args: &[Value]| {
                                 if args.len() >= 3 {
                                     let handle = if let Value::I32(h) = args[0] { h } else { 1 };
-                                    let ptr = if let Value::I32(p) = args[1] { p as u32 } else { 0 };
-                                    let len = if let Value::I32(l) = args[2] { l as u32 } else { 0 };
-
+                                    let ptr =
+                                        if let Value::I32(p) = args[1] { p as u32 } else { 0 };
+                                    let len =
+                                        if let Value::I32(l) = args[2] { l as u32 } else { 0 };
 
                                     // Try to read from WASM memory
                                     match read_mem(ptr, len) {
@@ -4857,46 +4885,55 @@ impl ComponentInstance {
                                             // Write to stdout or stderr
                                             use std::io::Write;
                                             let result = if handle == 1 {
-                                                std::io::stdout().write_all(&data)
+                                                std::io::stdout()
+                                                    .write_all(&data)
                                                     .and_then(|_| std::io::stdout().flush())
                                             } else if handle == 2 {
-                                                std::io::stderr().write_all(&data)
+                                                std::io::stderr()
+                                                    .write_all(&data)
                                                     .and_then(|_| std::io::stderr().flush())
                                             } else {
-                                                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid handle"))
+                                                Err(std::io::Error::new(
+                                                    std::io::ErrorKind::InvalidInput,
+                                                    "Invalid handle",
+                                                ))
                                             };
 
                                             match result {
                                                 Ok(_) => {
                                                     Ok(vec![Value::I64(0)]) // Success
-                                                }
+                                                },
                                                 Err(e) => {
                                                     #[cfg(feature = "tracing")]
                                                     tracing::warn!(error = ?e, "WASI write error");
                                                     Ok(vec![Value::I64(1)]) // Error
-                                                }
+                                                },
                                             }
-                                        }
+                                        },
                                         Err(e) => {
                                             #[cfg(feature = "tracing")]
                                             tracing::warn!(error = %e, "WASI memory read error");
                                             Ok(vec![Value::I64(1)]) // Error - can't read memory yet
-                                        }
+                                        },
                                     }
                                 } else {
                                     Ok(vec![Value::I64(1)]) // Error - wrong args
                                 }
                             }
-                        });
-                    let _ = engine.register_host_function(&iface, "[resource-drop]output-stream",
-                        |_args: &[Value]| Ok(vec![]));
+                        },
+                    );
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[resource-drop]output-stream",
+                        |_args: &[Value]| Ok(vec![]),
+                    );
                 }
 
                 // wasi:cli/stdout - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:cli/stdout@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-stdout",
-                        |_args: &[Value]| {
+                    let _ =
+                        engine.register_host_function(&iface, "get-stdout", |_args: &[Value]| {
                             Ok(vec![Value::I32(1)]) // Return stdout handle
                         });
                 }
@@ -4904,8 +4941,8 @@ impl ComponentInstance {
                 // wasi:cli/stderr - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:cli/stderr@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-stderr",
-                        |_args: &[Value]| {
+                    let _ =
+                        engine.register_host_function(&iface, "get-stderr", |_args: &[Value]| {
                             Ok(vec![Value::I32(2)]) // Return stderr handle
                         });
                 }
@@ -4913,123 +4950,185 @@ impl ComponentInstance {
                 // wasi:cli/stdin - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:cli/stdin@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-stdin",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // Return stdin handle
+                    let _ =
+                        engine.register_host_function(&iface, "get-stdin", |_args: &[Value]| {
+                            Ok(vec![Value::I32(0)])
+                        }); // Return stdin handle
                 }
 
                 // wasi:clocks/monotonic-clock - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:clocks/monotonic-clock@{}", version);
-                    let _ = engine.register_host_function(&iface, "now",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // instant (u64)
-                    let _ = engine.register_host_function(&iface, "subscribe-duration",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // pollable handle
+                    let _ = engine.register_host_function(&iface, "now", |_args: &[Value]| {
+                        Ok(vec![Value::I64(0)])
+                    }); // instant (u64)
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "subscribe-duration",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // pollable handle
                 }
 
                 // wasi:clocks/wall-clock - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:clocks/wall-clock@{}", version);
-                    let _ = engine.register_host_function(&iface, "now",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // datetime ptr
+                    let _ = engine.register_host_function(&iface, "now", |_args: &[Value]| {
+                        Ok(vec![Value::I32(0)])
+                    }); // datetime ptr
                 }
 
                 // wasi:random/random - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:random/random@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-random-bytes",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // list<u8> ptr
-                    let _ = engine.register_host_function(&iface, "get-random-u64",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // u64
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "get-random-bytes",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // list<u8> ptr
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "get-random-u64",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // u64
                 }
 
                 // wasi:filesystem/types - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:filesystem/types@{}", version);
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.create-directory-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.link-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.open-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)])); // result<descriptor, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.read",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)])); // result<tuple<list<u8>, bool>, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.read-directory",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)])); // result<directory-entry-stream, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.readlink-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)])); // result<string, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.remove-directory-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.rename-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[resource-drop]descriptor",
-                        |_args: &[Value]| Ok(vec![]));
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.stat",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)])); // result<descriptor-stat, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.stat-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)])); // result<descriptor-stat, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.symlink-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.sync-data",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.unlink-file-at",
-                        |_args: &[Value]| Ok(vec![Value::I64(0)])); // result<_, error>
-                    let _ = engine.register_host_function(&iface, "[method]descriptor.write",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I64(0)])); // result<filesize, error>
-                    let _ = engine.register_host_function(&iface, "[method]directory-entry-stream.read-directory-entry",
-                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)])); // result<option<directory-entry>, error>
-                    let _ = engine.register_host_function(&iface, "[resource-drop]directory-entry-stream",
-                        |_args: &[Value]| Ok(vec![]));
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.create-directory-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.link-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.open-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)]),
+                    ); // result<descriptor, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.read",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)]),
+                    ); // result<tuple<list<u8>, bool>, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.read-directory",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)]),
+                    ); // result<directory-entry-stream, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.readlink-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0), Value::I32(0)]),
+                    ); // result<string, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.remove-directory-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.rename-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[resource-drop]descriptor",
+                        |_args: &[Value]| Ok(vec![]),
+                    );
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.stat",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)]),
+                    ); // result<descriptor-stat, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.stat-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)]),
+                    ); // result<descriptor-stat, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.symlink-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.sync-data",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.unlink-file-at",
+                        |_args: &[Value]| Ok(vec![Value::I64(0)]),
+                    ); // result<_, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]descriptor.write",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I64(0)]),
+                    ); // result<filesize, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[method]directory-entry-stream.read-directory-entry",
+                        |_args: &[Value]| Ok(vec![Value::I64(0), Value::I32(0)]),
+                    ); // result<option<directory-entry>, error>
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "[resource-drop]directory-entry-stream",
+                        |_args: &[Value]| Ok(vec![]),
+                    );
                 }
 
                 // wasi:filesystem/preopens - register for all supported versions
                 for version in WASI_VERSIONS {
                     let iface = format!("wasi:filesystem/preopens@{}", version);
-                    let _ = engine.register_host_function(&iface, "get-directories",
-                        |_args: &[Value]| Ok(vec![Value::I32(0)])); // list<tuple<descriptor, string>> ptr
+                    let _ = engine.register_host_function(
+                        &iface,
+                        "get-directories",
+                        |_args: &[Value]| Ok(vec![Value::I32(0)]),
+                    ); // list<tuple<descriptor, string>> ptr
                 }
 
                 // 36 functions * 3 versions = 108 total registrations
 
                 // Load module into engine
-                let module_handle = engine.load_module(&binary_clone)
-                    .map_err(|e| {
-                        Error::runtime_error("Engine load failed")
-                    })?;
+                let module_handle = engine
+                    .load_module(&binary_clone)
+                    .map_err(|e| Error::runtime_error("Engine load failed"))?;
 
                 // Instantiate module
-                let instance = engine.instantiate(module_handle)
-                    .map_err(|e| {
-                        Error::runtime_error("Instantiation failed")
-                    })?;
+                let instance = engine
+                    .instantiate(module_handle)
+                    .map_err(|e| Error::runtime_error("Instantiation failed"))?;
 
                 // Populate instance_memory so WASI host functions can access WASM memory
                 // The engine stores instances and exposes them via get_instance()
                 #[cfg(feature = "std")]
                 match engine.get_instance(instance) {
                     Ok(inst_arc) => {
-                        let mut lock = instance_memory.lock().map_err(|_| {
-                            Error::runtime_error("Instance memory lock poisoned")
-                        })?;
+                        let mut lock = instance_memory
+                            .lock()
+                            .map_err(|_| Error::runtime_error("Instance memory lock poisoned"))?;
                         *lock = Some(inst_arc.clone());
-                    }
-                    Err(_e) => {
-                    }
+                    },
+                    Err(_e) => {},
                 }
 
                 // Call _initialize first (critical for TinyGo WASM)
                 #[cfg(feature = "std")]
                 match engine.execute(instance, "_initialize", &[]) {
-                    Ok(_) => {
-                    }
-                    Err(_e) => {
-                    }
+                    Ok(_) => {},
+                    Err(_e) => {},
                 }
 
                 // Try the actual entry points
                 #[cfg(feature = "std")]
                 let entry_points = vec![
                     "wasi:cli/run@0.2.0#run", // Component model entry point (primary)
-                    "_start",                  // WASI command entry point (fallback)
+                    "_start",                 // WASI command entry point (fallback)
                 ];
 
                 #[cfg(feature = "std")]
@@ -5038,15 +5137,13 @@ impl ComponentInstance {
 
                     let mut executed = false;
                     for entry_point in &entry_points {
-
                         // Prepare Component Model canonical ABI arguments
                         // The lowered core function signature depends on the component interface
                         // For now, try calling with no arguments to check the actual signature
-                        let args = vec![];  // Try with no arguments first
+                        let args = vec![]; // Try with no arguments first
 
                         match engine.execute(instance, entry_point, &args) {
                             Ok(results) => {
-
                                 // For Component Model functions with result types, the result is in the return values
                                 // TODO: Read the result from memory at ret_ptr (65500) when we have proper memory access
                                 if *entry_point == "wasi:cli/run@0.2.0#run" {
@@ -5055,27 +5152,21 @@ impl ComponentInstance {
 
                                 executed = true;
                                 break;
-                            }
+                            },
                             Err(e) => {
                                 continue;
-                            }
+                            },
                         }
                     }
 
-                    if !executed {
-                    }
-
+                    if !executed {}
                 }
 
                 Ok(vec![])
             })
-            .map_err(|e| {
-                Error::runtime_execution_error("Failed to spawn execution thread")
-            })?
+            .map_err(|e| Error::runtime_execution_error("Failed to spawn execution thread"))?
             .join()
-            .map_err(|e| {
-                Error::runtime_execution_error("Execution thread panicked")
-            })??;
+            .map_err(|e| Error::runtime_execution_error("Execution thread panicked"))??;
 
         Ok(result)
     }
