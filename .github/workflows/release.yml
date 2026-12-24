@@ -44,6 +44,12 @@ on:
   push:
     tags:
       - "v*"
+  # A pull request that changes this file or the Rust version builds every
+  # target and stops there: no archive, no release.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - rust-toolchain.toml
   # Manual re-run for a tag whose initial run failed partway. The tag
   # must already exist; this does not create tags.
   workflow_dispatch:
@@ -183,7 +189,7 @@ jobs:
       # --version` is not exactly `kiln <tag without v>`. Skipped only for the cross-compiled target,
       # which the x86_64 runner cannot execute.
       - name: Assert --version matches the tag
-        if: ${{ !matrix.cross }}
+        if: ${{ !matrix.cross && github.event_name != 'pull_request' }}
         env:
           INPUT_TAG: ${{ inputs.tag }}
           # Empty except for musl aarch64, which runs under qemu-user.
@@ -203,6 +209,7 @@ jobs:
           done
 
       - name: Package
+        if: github.event_name != 'pull_request'
         env:
           # Resolve the version once: tag push -> refs/tags/vX.Y.Z;
           # workflow_dispatch -> the user-supplied tag input. Bound via
@@ -224,6 +231,7 @@ jobs:
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
         with:
           name: binary-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
@@ -233,6 +241,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     needs: [build-binaries]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       # Keyless signing + provenance need an OIDC token; release-asset
