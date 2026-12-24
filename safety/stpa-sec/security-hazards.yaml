@@ -10,9 +10,11 @@
 # assume an intelligent adversary who crafts inputs specifically to trigger the
 # hazardous state.
 
-security-hazards:
+artifacts:
   - id: SH-1
+    type: sec-hazard
     title: Bounds check bypass via memory64 address truncation
+    status: draft
     description: >
       The engine's bounds check path truncates a 64-bit effective address
       to 32 bits before comparison. An adversary crafts a memory64 module
@@ -23,19 +25,24 @@ security-hazards:
       to linear memory (e.g., memory size fields, bounds check constants).
       If the linear memory buffer is allocated from a larger host buffer,
       the truncated address may reach host data.
-    security-losses: [SL-1]
-    safety-hazards: [H-2]
-    attack-vector: >
-      Attacker provides a memory64 module with i64.load instructions using
-      addresses like 0x1_0000_0040 that truncate to 0x40, bypassing a
-      bounds check against the full 64-bit address space.
-    exploitability: high
-    rationale: >
-      Memory64 is a new feature; bounds check code paths may not have been
-      updated from 32-bit to 64-bit arithmetic throughout the codebase.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Attacker provides a memory64 module with i64.load instructions using
+        addresses like 0x1_0000_0040 that truncate to 0x40, bypassing a
+        bounds check against the full 64-bit address space.
+      exploitability: high
+      rationale: >
+        Memory64 is a new feature; bounds check code paths may not have been
+        updated from 32-bit to 64-bit arithmetic throughout the codebase.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: traces-to, target: H-2}
 
   - id: SH-2
+    type: sec-hazard
     title: Type confusion via incorrect GC casting
+    status: draft
     description: >
       The engine's ref.cast or br_on_cast implementation has an incorrect
       subtype hierarchy check. An adversary constructs a module with a
@@ -46,21 +53,27 @@ security-hazards:
       performing a type-confused memory read. If struct fields contain
       indices into tables or memories, the confusion can escalate to
       out-of-bounds access.
-    security-losses: [SL-1, SL-3]
-    safety-hazards: [H-12]
-    attack-vector: >
-      Attacker defines: (type $a (sub (struct (field i32) (field i64))))
-      and (type $b (sub (struct (field i64) (field i32)))). Both are subtypes
-      of structref. A ref.cast from $a to $b reinterprets the i32 field as
-      the low half of an i64, and the i64 field as an i32, producing
-      attacker-controlled values at unexpected widths.
-    exploitability: medium
-    rationale: >
-      GC type hierarchies are complex; subtype checking must be both
-      sound and complete. Incomplete checks enable type confusion.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Attacker defines: (type $a (sub (struct (field i32) (field i64))))
+        and (type $b (sub (struct (field i64) (field i32)))). Both are subtypes
+        of structref. A ref.cast from $a to $b reinterprets the i32 field as
+        the low half of an i64, and the i64 field as an i32, producing
+        attacker-controlled values at unexpected widths.
+      exploitability: medium
+      rationale: >
+        GC type hierarchies are complex; subtype checking must be both
+        sound and complete. Incomplete checks enable type confusion.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-12}
 
   - id: SH-3
+    type: sec-hazard
     title: Resource exhaustion via unbounded GC allocation in kiln-builtins
+    status: draft
     description: >
       In the kiln-builtins no_std runtime support library, GC heap objects
       are allocated from the bounded allocation pool but never reclaimed
@@ -72,21 +85,27 @@ security-hazards:
       and other internal data) to fail. This is a denial-of-service attack
       that can prevent safety-critical code from executing on embedded
       targets.
-    security-losses: [SL-2]
-    safety-hazards: [H-12, H-3]
-    attack-vector: >
-      Module contains: (func (loop (struct.new $large_struct) (br 0)))
-      where $large_struct has many fields. After Synth compilation, each
-      iteration allocates from kiln-builtins pool without possibility of
-      reclamation.
-    exploitability: high
-    rationale: >
-      GC allocation in kiln-builtins shares the same pool as runtime
-      intrinsic state. Pool exhaustion is trivially achievable by an
-      adversary in the embedded execution path.
+    fields:
+      cia-impact: [availability]
+      attack-vector: >
+        Module contains: (func (loop (struct.new $large_struct) (br 0)))
+        where $large_struct has many fields. After Synth compilation, each
+        iteration allocates from kiln-builtins pool without possibility of
+        reclamation.
+      exploitability: high
+      rationale: >
+        GC allocation in kiln-builtins shares the same pool as runtime
+        intrinsic state. Pool exhaustion is trivially achievable by an
+        adversary in the embedded execution path.
+    links:
+      - {type: leads-to-sec-loss, target: SL-2}
+      - {type: traces-to, target: H-12}
+      - {type: traces-to, target: H-3}
 
   - id: SH-4
+    type: sec-hazard
     title: Timing side channels in atomic operations
+    status: draft
     description: >
       Atomic memory operations (atomic.wait, atomic.notify, atomic RMW)
       have timing characteristics that depend on the state of shared
@@ -96,19 +115,24 @@ security-hazards:
       the host runtime is performing operations on adjacent memory. On
       platforms with hardware atomics, cache-line contention patterns
       reveal information about co-located data access.
-    security-losses: [SL-3]
-    safety-hazards: [H-11]
-    attack-vector: >
-      Adversary repeatedly executes atomic.wait with timeout=0 and measures
-      the return time. Variations reveal whether another agent recently
-      modified the target address.
-    exploitability: low
-    rationale: >
-      Timing side channels are difficult to exploit but relevant for
-      high-assurance systems where information flow must be controlled.
+    fields:
+      cia-impact: [confidentiality]
+      attack-vector: >
+        Adversary repeatedly executes atomic.wait with timeout=0 and measures
+        the return time. Variations reveal whether another agent recently
+        modified the target address.
+      exploitability: low
+      rationale: >
+        Timing side channels are difficult to exploit but relevant for
+        high-assurance systems where information flow must be controlled.
+    links:
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-11}
 
   - id: SH-5
+    type: sec-hazard
     title: Stack overflow via deeply nested blocks or calls
+    status: draft
     description: >
       An adversary crafts a module with deeply nested block structures
       (block within block within block, thousands deep) or deeply recursive
@@ -117,20 +141,27 @@ security-hazards:
       before it corrupts adjacent memory (e.g., the shadow stack, the
       linear memory bounds, or host stack frames), the adversary may
       achieve control flow hijacking or data corruption.
-    security-losses: [SL-1, SL-4]
-    safety-hazards: [H-2, H-3]
-    attack-vector: >
-      Module with 10,000 nested blocks: (block (block (block ... (br 9999)
-      ...))). Each block pushes to the label stack. If the label stack is
-      unbounded or shares memory with other structures, overflow corrupts
-      adjacent data.
-    exploitability: medium
-    rationale: >
-      Stack overflow is a classic attack vector. The runtime must enforce
-      limits before corruption occurs, not after.
+    fields:
+      cia-impact: [integrity, availability]
+      attack-vector: >
+        Module with 10,000 nested blocks: (block (block (block ... (br 9999)
+        ...))). Each block pushes to the label stack. If the label stack is
+        unbounded or shares memory with other structures, overflow corrupts
+        adjacent data.
+      exploitability: medium
+      rationale: >
+        Stack overflow is a classic attack vector. The runtime must enforce
+        limits before corruption occurs, not after.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-4}
+      - {type: traces-to, target: H-2}
+      - {type: traces-to, target: H-3}
 
   - id: SH-6
+    type: sec-hazard
     title: Integer overflow in wide arithmetic affecting control flow
+    status: draft
     description: >
       An adversary exploits incorrect wide arithmetic (128-bit integer
       operations) to produce wrong comparison results that affect branch
@@ -140,20 +171,26 @@ security-hazards:
       validation logic implemented in WebAssembly (e.g., bounds checks,
       authentication checks, or capability validations within the wasm
       module itself).
-    security-losses: [SL-1, SL-4]
-    safety-hazards: [H-1]
-    attack-vector: >
-      Module implements a capability check using 128-bit arithmetic:
-      if (i64.mul_wide_u(token, secret) == expected) { grant_access() }.
-      Incorrect high-word computation causes the check to pass with a
-      forged token.
-    exploitability: medium
-    rationale: >
-      Wide arithmetic is new and complex. Implementation errors in
-      carry propagation or sign extension are plausible.
+    fields:
+      cia-impact: [integrity]
+      attack-vector: >
+        Module implements a capability check using 128-bit arithmetic:
+        if (i64.mul_wide_u(token, secret) == expected) { grant_access() }.
+        Incorrect high-word computation causes the check to pass with a
+        forged token.
+      exploitability: medium
+      rationale: >
+        Wide arithmetic is new and complex. Implementation errors in
+        carry propagation or sign extension are plausible.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-4}
+      - {type: traces-to, target: H-1}
 
   - id: SH-7
+    type: sec-hazard
     title: ABI mismatch between Synth-compiled code and kiln-builtins
+    status: draft
     description: >
       Synth compiles core WebAssembly modules to native ELF binaries that
       call into kiln-builtins via a C ABI interface. If Synth and
@@ -165,24 +202,31 @@ security-hazards:
       offsets, bypass capability checks by reading wrong argument slots,
       or corrupt its internal state by writing return values to wrong
       locations.
-    security-losses: [SL-1, SL-4]
-    safety-hazards: [H-2, H-1]
-    attack-vector: >
-      Adversary provides a component that, after Meld lowering and Synth
-      compilation, produces a native call sequence where the argument
-      layout exploits a disagreement between Synth's ABI assumptions and
-      kiln-builtins' ABI expectations. For example, Synth places a
-      memory base pointer in register r2 while kiln-builtins reads it
-      from r3, causing a bounds check to use an attacker-controlled value.
-    exploitability: medium
-    rationale: >
-      The Synth-to-kiln-builtins ABI is defined by convention across two
-      independent codebases. Version skew or platform-specific calling
-      convention differences (ARM vs RISC-V) create opportunities for
-      mismatch.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Adversary provides a component that, after Meld lowering and Synth
+        compilation, produces a native call sequence where the argument
+        layout exploits a disagreement between Synth's ABI assumptions and
+        kiln-builtins' ABI expectations. For example, Synth places a
+        memory base pointer in register r2 while kiln-builtins reads it
+        from r3, causing a bounds check to use an attacker-controlled value.
+      exploitability: medium
+      rationale: >
+        The Synth-to-kiln-builtins ABI is defined by convention across two
+        independent codebases. Version skew or platform-specific calling
+        convention differences (ARM vs RISC-V) create opportunities for
+        mismatch.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-4}
+      - {type: traces-to, target: H-2}
+      - {type: traces-to, target: H-1}
 
   - id: SH-8
+    type: sec-hazard
     title: Capability escalation through Meld component fusion
+    status: draft
     description: >
       Meld fuses multiple components into core modules at build time,
       resolving inter-component imports to direct calls. If Meld's fusion
@@ -192,23 +236,29 @@ security-hazards:
       adversary who controls component A's source can exploit this to
       access filesystem, network, or other WASI capabilities that the
       original component graph did not authorize for A.
-    security-losses: [SL-1, SL-3]
-    safety-hazards: [H-8]
-    attack-vector: >
-      Adversary publishes a component that declares a narrow import
-      (e.g., wasi:clocks/monotonic-clock). Meld's fusion, due to a name
-      resolution bug or overly permissive matching, wires this import to
-      a broader export (e.g., wasi:filesystem/types) from another
-      component in the graph. The adversary's code now has filesystem
-      access through the misrouted import.
-    exploitability: medium
-    rationale: >
-      Component fusion is a complex graph transformation. Name resolution
-      across WIT interfaces with versioning and aliasing creates
-      opportunities for incorrect wiring that escalates capabilities.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Adversary publishes a component that declares a narrow import
+        (e.g., wasi:clocks/monotonic-clock). Meld's fusion, due to a name
+        resolution bug or overly permissive matching, wires this import to
+        a broader export (e.g., wasi:filesystem/types) from another
+        component in the graph. The adversary's code now has filesystem
+        access through the misrouted import.
+      exploitability: medium
+      rationale: >
+        Component fusion is a complex graph transformation. Name resolution
+        across WIT interfaces with versioning and aliasing creates
+        opportunities for incorrect wiring that escalates capabilities.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-8}
 
   - id: SH-9
+    type: sec-hazard
     title: Resource handle forgery via crafted handle values
+    status: draft
     description: >
       The RFC #46 host intrinsics __wasm_import_<iface>_thing_new,
       thing_rep, and thing_drop operate on integer handle values that
@@ -222,23 +272,30 @@ security-hazards:
       thing_rep, corrupt another component's resource via thing_drop, or
       cause a type confusion by using a handle created for resource type A
       with thing_rep for resource type B.
-    security-losses: [SL-1, SL-3]
-    safety-hazards: [H-6, H-13]
-    attack-vector: >
-      Adversary's component calls thing_rep(handle=42) where handle 42
-      belongs to a co-resident component's file descriptor resource. The
-      returned representation is the raw fd number, which the adversary
-      uses to construct a WASI call targeting that fd. Alternatively, the
-      adversary calls thing_drop(handle=42) to close the victim's fd,
-      causing the victim to fail on subsequent I/O.
-    exploitability: high
-    rationale: >
-      Handle values are plain integers with no cryptographic binding to
-      the creating component. Without ownership and generation checks,
-      handles are trivially forgeable by any code in the fused module.
+    fields:
+      cia-impact: [confidentiality, integrity, availability]
+      attack-vector: >
+        Adversary's component calls thing_rep(handle=42) where handle 42
+        belongs to a co-resident component's file descriptor resource. The
+        returned representation is the raw fd number, which the adversary
+        uses to construct a WASI call targeting that fd. Alternatively, the
+        adversary calls thing_drop(handle=42) to close the victim's fd,
+        causing the victim to fail on subsequent I/O.
+      exploitability: high
+      rationale: >
+        Handle values are plain integers with no cryptographic binding to
+        the creating component. Without ownership and generation checks,
+        handles are trivially forgeable by any code in the fused module.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-6}
+      - {type: traces-to, target: H-13}
 
   - id: SH-10
+    type: sec-hazard
     title: Stream buffer overflow via attacker-controlled length
+    status: draft
     description: >
       The RFC #46 stream_read(stream, memory, buffer, length) intrinsic
       writes up to `length` bytes into guest linear memory starting at
@@ -252,23 +309,30 @@ security-hazards:
       the capability-based memory budget tracker, or adjacent component
       memories. The same attack applies to stream_write reading from
       out-of-bounds guest memory, potentially leaking host data.
-    security-losses: [SL-1, SL-4]
-    safety-hazards: [H-2, H-13]
-    attack-vector: >
-      Module calls stream_read(stream_id, 0, buffer=0xFFFF_FF00, length=0x200).
-      The effective range [0xFFFF_FF00, 0x1_0000_0100) extends 256 bytes past
-      the end of a 4 GiB linear memory. On a no_std platform where linear
-      memory is a contiguous allocation, the overflow writes into whatever
-      follows: potentially the resource table, capability budget, or another
-      component's memory.
-    exploitability: high
-    rationale: >
-      Buffer overflow via unchecked length is a classic vulnerability.
-      Stream intrinsics are new API surface from RFC #46 that may not
-      yet have hardened bounds checking.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Module calls stream_read(stream_id, 0, buffer=0xFFFF_FF00, length=0x200).
+        The effective range [0xFFFF_FF00, 0x1_0000_0100) extends 256 bytes past
+        the end of a 4 GiB linear memory. On a no_std platform where linear
+        memory is a contiguous allocation, the overflow writes into whatever
+        follows: potentially the resource table, capability budget, or another
+        component's memory.
+      exploitability: high
+      rationale: >
+        Buffer overflow via unchecked length is a classic vulnerability.
+        Stream intrinsics are new API surface from RFC #46 that may not
+        yet have hardened bounds checking.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-4}
+      - {type: traces-to, target: H-2}
+      - {type: traces-to, target: H-13}
 
   - id: SH-11
+    type: sec-hazard
     title: Thread sandbox escape via cross-component thread_switch_to
+    status: draft
     description: >
       The RFC #46 thread_switch_to(thread_id) intrinsic directs the
       executor to suspend the current wasm logical thread and resume
@@ -286,27 +350,34 @@ security-hazards:
       different RTOS task groups with different MPU configurations,
       the cross-component switch may also bypass hardware memory
       protection if the gale task inherits the target's MPU settings.
-    security-losses: [SL-1, SL-3]
-    safety-hazards: [H-14, H-17]
-    attack-vector: >
-      Adversary's component A observes (or guesses) that component B's
-      thread_id is 3 (thread IDs may be sequential integers). Component
-      A calls thread_switch_to(3). If the executor does not check
-      ownership, the switch places A's execution in B's context. A
-      then reads B's linear memory (containing secrets, keys, or
-      application data) via ordinary load instructions.
-    exploitability: high
-    rationale: >
-      Thread IDs are plain integers with no cryptographic binding to
-      the creating component. Without ownership validation in the
-      executor, cross-component switching is trivially achievable.
-      This is analogous to SH-9 (resource handle forgery) but at the
-      thread level, with more severe consequences because thread
-      switching grants full memory access rather than just resource
-      representation access.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Adversary's component A observes (or guesses) that component B's
+        thread_id is 3 (thread IDs may be sequential integers). Component
+        A calls thread_switch_to(3). If the executor does not check
+        ownership, the switch places A's execution in B's context. A
+        then reads B's linear memory (containing secrets, keys, or
+        application data) via ordinary load instructions.
+      exploitability: high
+      rationale: >
+        Thread IDs are plain integers with no cryptographic binding to
+        the creating component. Without ownership validation in the
+        executor, cross-component switching is trivially achievable.
+        This is analogous to SH-9 (resource handle forgery) but at the
+        thread level, with more severe consequences because thread
+        switching grants full memory access rather than just resource
+        representation access.
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-14}
+      - {type: traces-to, target: H-17}
 
   - id: SH-12
+    type: sec-hazard
     title: Stream data exfiltration via cross-component handle confusion
+    status: draft
     description: >
       An adversary crafts a fused module that uses a stream reader
       handle belonging to a different component instance. The stream
@@ -322,19 +393,24 @@ security-hazards:
       by shared memory ring buffers, the adversary may also be able to
       directly access the ring buffer memory if MPU regions are not
       configured per-stream.
-    security-losses: [SL-1, SL-3]
-    safety-hazards: [H-16, H-17]
-    attack-vector: >
-      Component A knows that component B created a stream with writer
-      handle 5 and reader handle 6 (handles are sequential integers).
-      A calls stream_read(6, 0, buffer=0x100, length=64) to read 64
-      elements from B's stream into A's linear memory. If the stream
-      read intrinsic does not check ownership, A receives B's data.
-      Alternatively, A calls stream_write(5, 0, buffer=0x200, length=1)
-      to inject a single crafted element into B's stream.
-    exploitability: high
-    rationale: >
-      Stream handles are integers indexing into a shared stream table.
-      Without per-component ownership checks, any component can read
-      from or write to any stream in the system. This is the stream
-      analog of SH-9 (resource handle forgery).
+    fields:
+      cia-impact: [confidentiality, integrity]
+      attack-vector: >
+        Component A knows that component B created a stream with writer
+        handle 5 and reader handle 6 (handles are sequential integers).
+        A calls stream_read(6, 0, buffer=0x100, length=64) to read 64
+        elements from B's stream into A's linear memory. If the stream
+        read intrinsic does not check ownership, A receives B's data.
+        Alternatively, A calls stream_write(5, 0, buffer=0x200, length=1)
+        to inject a single crafted element into B's stream.
+      exploitability: high
+      rationale: >
+        Stream handles are integers indexing into a shared stream table.
+        Without per-component ownership checks, any component can read
+        from or write to any stream in the system. This is the stream
+        analog of SH-9 (resource handle forgery).
+    links:
+      - {type: leads-to-sec-loss, target: SL-1}
+      - {type: leads-to-sec-loss, target: SL-3}
+      - {type: traces-to, target: H-16}
+      - {type: traces-to, target: H-17}

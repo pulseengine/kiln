@@ -16,9 +16,11 @@
 # is to escape the WebAssembly sandbox, exhaust host resources, or leak
 # information from the host or other modules.
 
-security-losses:
+artifacts:
   - id: SL-1
+    type: sec-loss
     title: Sandbox escape — wasm code accesses host memory
+    status: draft
     description: >
       An adversarial WebAssembly module reads or writes memory outside its
       own linear memory, accessing host process memory, runtime internal
@@ -27,12 +29,18 @@ security-losses:
       systems without MMU/MPU protection, a sandbox escape can access
       arbitrary physical memory including security-critical peripherals
       (cryptographic key storage, secure boot configuration).
-    impact: arbitrary-code-execution, data-theft, privilege-escalation
-    safety-losses: [L-2, L-8]
-    stakeholders: [developers, end-users, certification-authorities]
+    fields:
+      cia-impact: [confidentiality, integrity]
+      impact: arbitrary-code-execution, data-theft, privilege-escalation
+      stakeholders: [developers, end-users, certification-authorities]
+    links:
+      - {type: traces-to, target: L-2}
+      - {type: traces-to, target: L-8}
 
   - id: SL-2
+    type: sec-loss
     title: Denial of service — resource exhaustion
+    status: draft
     description: >
       An adversarial WebAssembly module exhausts host resources (memory,
       CPU time, allocation pool, stack space) to the point where the host
@@ -41,12 +49,18 @@ security-losses:
       resource exhaustion can prevent safety-critical tasks from executing
       within their deadlines (e.g., watchdog servicing, sensor polling,
       actuator control).
-    impact: system-unavailability, safety-deadline-miss
-    safety-losses: [L-3, L-7]
-    stakeholders: [developers, end-users, certification-authorities]
+    fields:
+      cia-impact: [availability]
+      impact: system-unavailability, safety-deadline-miss
+      stakeholders: [developers, end-users, certification-authorities]
+    links:
+      - {type: traces-to, target: L-3}
+      - {type: traces-to, target: L-7}
 
   - id: SL-3
+    type: sec-loss
     title: Information disclosure — side channel leakage
+    status: draft
     description: >
       An adversarial WebAssembly module infers information about the host,
       other modules, or the runtime's internal state through timing,
@@ -55,12 +69,17 @@ security-losses:
       atomic operation timing revealing contention, cache-line-granularity
       memory access patterns, and observable differences in trap messages
       that reveal internal addresses or sizes.
-    impact: data-theft, cryptographic-key-recovery
-    safety-losses: [L-6]
-    stakeholders: [developers, end-users]
+    fields:
+      cia-impact: [confidentiality]
+      impact: data-theft, cryptographic-key-recovery
+      stakeholders: [developers, end-users]
+    links:
+      - {type: traces-to, target: L-6}
 
   - id: SL-4
+    type: sec-loss
     title: Code execution outside wasm sandbox
+    status: draft
     description: >
       An adversarial WebAssembly module achieves execution of arbitrary
       native code on the host system, bypassing the interpreter loop
@@ -70,6 +89,11 @@ security-losses:
       CFI violations to redirect control flow to attacker-controlled
       gadgets. This is the most severe security loss as it grants the
       attacker full host-level privileges.
-    impact: arbitrary-code-execution, full-system-compromise
-    safety-losses: [L-1, L-2, L-8]
-    stakeholders: [developers, end-users, certification-authorities]
+    fields:
+      cia-impact: [confidentiality, integrity, availability]
+      impact: arbitrary-code-execution, full-system-compromise
+      stakeholders: [developers, end-users, certification-authorities]
+    links:
+      - {type: traces-to, target: L-1}
+      - {type: traces-to, target: L-2}
+      - {type: traces-to, target: L-8}
