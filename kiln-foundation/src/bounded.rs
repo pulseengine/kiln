@@ -756,9 +756,7 @@ where
         let slice_view = self
             .handler
             .get_slice_mut(offset, self.item_serialized_size) // Changed to get_slice_mut
-            .map_err(|e| {
-                BoundedError::runtime_execution_error("Operation failed")
-            })?;
+            .map_err(|e| BoundedError::runtime_execution_error("Operation failed"))?;
 
         // Before deserializing, if verification is high, consider if a checksum of this
         // specific item was stored or if we rely on the whole-collection
@@ -1231,9 +1229,7 @@ where
         let slice_view = self
             .provider
             .borrow_slice(offset, self.item_serialized_size) // BoundedVec uses borrow_slice from MemoryProvider
-            .map_err(|e| {
-                BoundedError::runtime_execution_error("Operation failed")
-            })?;
+            .map_err(|e| BoundedError::runtime_execution_error("Operation failed"))?;
 
         // The slice from MemoryProvider is assumed to be &[u8] if P is e.g.
         // GlobalBufferProvider or P directly returns &[u8] via its get_slice.

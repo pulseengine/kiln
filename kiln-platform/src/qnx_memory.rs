@@ -636,7 +636,8 @@ mod tests {
         // Binary std/no_std choice
         let mut allocator = QnxAllocatorBuilder::new()
             .with_guard_pages(false) // No guard pages for simpler testing
-            .build().unwrap();
+            .build()
+            .unwrap();
 
         // Allocate 1 page
         let result = allocator.allocate(1, Some(4));

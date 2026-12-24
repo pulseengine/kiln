@@ -1,3 +1,11 @@
+# One Rust version for every build, so that a new release of Rust does not
+# change what CI checks or how a kiln release is built. Raise it in its own pull
+# request. Jobs that set a toolchain override (actions-rs/toolchain) ignore it.
 [toolchain]
-channel = "stable"
-version = "1.86.0" 
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
+targets = [
+  "x86_64-unknown-linux-musl",   # release.yml and the static musl build in ci.yml
+  "aarch64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu",   # release.yml, with cross
+]

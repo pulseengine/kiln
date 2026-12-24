@@ -573,7 +573,9 @@ impl BoundedHostIntegrationManager {
     #[must_use]
     pub fn get_statistics(&self) -> HostIntegrationStatistics {
         let active_calls = self.active_calls.len();
-        let max_call_depth = self.active_calls.iter()
+        let max_call_depth = self
+            .active_calls
+            .iter()
             .map(|_| 1) // Simplified depth calculation
             .max()
             .unwrap_or(0);

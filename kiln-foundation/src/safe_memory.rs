@@ -698,8 +698,14 @@ impl fmt::Debug for StdProvider {
             .field("capacity", &self.data.capacity())
             .field("len", &self.data.len())
             .field("access_count", &self.access_count.load(Ordering::Relaxed))
-            .field("max_access_size", &self.max_access_size.load(Ordering::Relaxed))
-            .field("unique_regions", &self.unique_regions.load(Ordering::Relaxed))
+            .field(
+                "max_access_size",
+                &self.max_access_size.load(Ordering::Relaxed),
+            )
+            .field(
+                "unique_regions",
+                &self.unique_regions.load(Ordering::Relaxed),
+            )
             .field("verification_level", &self.verification_level)
             // Not displaying access_log or regions_hash to avoid excessive output
             .finish()
