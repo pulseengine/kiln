@@ -44,11 +44,14 @@ on:
   push:
     tags:
       - "v*"
-  # A pull request that changes this file or the Rust version builds every
-  # target and stops there: no archive, no release.
+  # A pull request that changes this file, the Rust version or a release note
+  # builds every target with the jobs below and stops there: no archive, no
+  # release. Every release adds a release note, so its pull request shows that
+  # all targets build before the tag exists.
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/release-notes/**
       - rust-toolchain.toml
   # Manual re-run for a tag whose initial run failed partway. The tag
   # must already exist; this does not create tags.
@@ -115,6 +118,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+          # A pull request may read the cache but not write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install cross (linux aarch64 only)
         if: matrix.cross
@@ -186,10 +191,11 @@ jobs:
 
       # #486 / SR-64: the shipped binary must state the version it was tagged
       # as. Run the freshly built binary and fail the release if `kiln
-      # --version` is not exactly `kiln <tag without v>`. Skipped only for the cross-compiled target,
-      # which the x86_64 runner cannot execute.
+      # --version` is not exactly `kiln <tag without v>`. A pull request has no
+      # tag; there the version in Cargo.toml counts. Skipped only for the
+      # cross-compiled target, which the x86_64 runner cannot execute.
       - name: Assert --version matches the tag
-        if: ${{ !matrix.cross && github.event_name != 'pull_request' }}
+        if: ${{ !matrix.cross }}
         env:
           INPUT_TAG: ${{ inputs.tag }}
           # Empty except for musl aarch64, which runs under qemu-user.
@@ -197,7 +203,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            VERSION="$(cargo metadata --no-deps --format-version 1 \
+              | jq -er '.packages[] | select(.name == "kilnd") | .version')"
+          else
+            VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          fi
           for BIN in kiln; do
             GOT="$($RUN_PREFIX "target/${TARGET}/release/${BIN}" --version | tr -d '\r')"
             WANT="${BIN} ${VERSION#v}"
