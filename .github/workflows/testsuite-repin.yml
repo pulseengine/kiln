@@ -35,6 +35,10 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
+
       - name: Bump testsuite to latest upstream
         id: bump
         run: |

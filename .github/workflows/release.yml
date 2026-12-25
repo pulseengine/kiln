@@ -1,7 +1,7 @@
 name: Release
 
 # Tag-triggered: builds the kiln runtime CLI (the only released binary;
-# the deprecated `kilnd` alias was removed — SR-66) for six targets
+# the deprecated `kilnd` alias was removed — SR-66) for five targets
 # (including static x86_64/aarch64 musl — SR-68), then
 # publishes a standardised PulseEngine release. Pattern mirrors
 # pulseengine/relay/.github/workflows/release.yml (itself derived from
@@ -9,7 +9,7 @@ name: Release
 # SLSA build provenance, rivet snapshot, build-env capture.
 #
 # Required release assets, per the standardised pattern:
-#   kiln-vX.Y.Z-<triple>.{tar.gz|zip}          # cross-compiled kiln binaries
+#   kiln-vX.Y.Z-<triple>.tar.gz               # cross-compiled kiln binaries
 #   kiln-X.Y.Z.cdx.json                         # CycloneDX SBOM (kilnd toolchain)
 #   kiln-X.Y.Z.vex.cdx.json                     # CycloneDX VEX: advisory analysis vs the SBOM (SR-69)
 #   rivet-snapshot-vX.Y.Z.json                  # audit-ready rivet artifact graph
@@ -44,6 +44,15 @@ on:
   push:
     tags:
       - "v*"
+  # A pull request that changes this file, the Rust version or a release note
+  # builds every target with the jobs below and stops there: no archive, no
+  # release. Every release adds a release note, so its pull request shows that
+  # all targets build before the tag exists.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/release-notes/**
+      - rust-toolchain.toml
   # Manual re-run for a tag whose initial run failed partway. The tag
   # must already exist; this does not create tags.
   workflow_dispatch:
@@ -70,10 +79,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
-            archive: tar.gz
             cross: true
           # Static musl builds (SR-68): run without glibc (Alpine, distroless,
           # RHEL 8, Ubuntu 20.04). Built with cargo-zigbuild; the binaries are
@@ -81,24 +88,17 @@ jobs:
           # --version check (aarch64 via qemu-user).
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            archive: tar.gz
             zigbuild: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04
-            archive: tar.gz
             zigbuild: true
             runner_prefix: qemu-aarch64
           # No x86_64-apple-darwin (Intel macOS) build from v0.9.0 on: Intel Macs
           # build from source (cargo install --git ... kilnd).
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
     env:
       TARGET: ${{ matrix.target }}
-      ARCHIVE_KIND: ${{ matrix.archive }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -107,12 +107,19 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
-          toolchain: stable
+          toolchain: "1.100.1" # same as rust-toolchain.toml
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml decides if it ever differs from the version above.
+      - name: Show the Rust version that builds
+        shell: bash
+        run: rustc --version
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+          # A pull request may read the cache but not write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install cross (linux aarch64 only)
         if: matrix.cross
@@ -177,16 +184,16 @@ jobs:
         shell: bash
         run: cross build --release --target "$TARGET" -p kilnd
 
-      - name: Strip binaries (Unix)
-        if: runner.os != 'Windows'
+      - name: Strip binaries
         shell: bash
         run: |
           strip "target/${TARGET}/release/kiln" 2>/dev/null || true
 
       # #486 / SR-64: the shipped binary must state the version it was tagged
       # as. Run the freshly built binary and fail the release if `kiln
-      # --version` is not exactly `kiln <tag without v>`. Skipped only for the cross-compiled target,
-      # which the x86_64 runner cannot execute.
+      # --version` is not exactly `kiln <tag without v>`. A pull request has no
+      # tag; there the version in Cargo.toml counts. Skipped only for the
+      # cross-compiled target, which the x86_64 runner cannot execute.
       - name: Assert --version matches the tag
         if: ${{ !matrix.cross }}
         env:
@@ -196,11 +203,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
-          EXE=""
-          if [ "$ARCHIVE_KIND" = "zip" ]; then EXE=".exe"; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            VERSION="$(cargo metadata --no-deps --format-version 1 \
+              | jq -er '.packages[] | select(.name == "kilnd") | .version')"
+          else
+            VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          fi
           for BIN in kiln; do
-            GOT="$($RUN_PREFIX "target/${TARGET}/release/${BIN}${EXE}" --version | tr -d '\r')"
+            GOT="$($RUN_PREFIX "target/${TARGET}/release/${BIN}" --version | tr -d '\r')"
             WANT="${BIN} ${VERSION#v}"
             if [ "$GOT" != "$WANT" ]; then
               echo "::error::${BIN} --version printed '${GOT}', expected '${WANT}'"
@@ -209,8 +219,8 @@ jobs:
             echo "${BIN} --version -> ${GOT}"
           done
 
-      - name: Package (tar.gz)
-        if: matrix.archive == 'tar.gz'
+      - name: Package
+        if: github.event_name != 'pull_request'
         env:
           # Resolve the version once: tag push -> refs/tags/vX.Y.Z;
           # workflow_dispatch -> the user-supplied tag input. Bound via
@@ -231,24 +241,8 @@ jobs:
           tar -czf "$ARCHIVE" -C staging .
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
-      - name: Package (zip)
-        if: matrix.archive == 'zip'
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
-          ARCHIVE="kiln-${VERSION}-${TARGET}.zip"
-          mkdir -p staging
-          cp "target/${TARGET}/release/kiln.exe" staging/
-          cp kilnd/README.md staging/README.md 2>/dev/null || true
-          cp CHANGELOG.md staging/ 2>/dev/null || true
-          cp LICENSE staging/ 2>/dev/null || true
-          cd staging && 7z a "../${ARCHIVE}" . && cd ..
-          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
         with:
           name: binary-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
@@ -258,6 +252,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     needs: [build-binaries]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       # Keyless signing + provenance need an OIDC token; release-asset
@@ -282,13 +277,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) \
+          find artifacts -type f -name "*.tar.gz" \
             -exec cp {} release-assets/ \;
           ls -la release-assets/
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
-          toolchain: stable
+          toolchain: "1.100.1" # same as rust-toolchain.toml
 
       # ── rivet snapshot ───────────────────────────────────────────────
       # Every release carries an audit-ready snapshot of the rivet
@@ -449,7 +444,6 @@ jobs:
         with:
           subject-path: |
             release-assets/*.tar.gz
-            release-assets/*.zip
 
       # ── Sigstore keyless signing (cosign) ────────────────────────────
       # Signs SHA256SUMS.txt so a consumer can verify the checksum file
