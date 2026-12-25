@@ -8,6 +8,7 @@ project:
   schemas:
     - common
     - stpa
+    - stpa-sec
     - dev
     # ASPICE 4.0 V-model verification types (SWE.5/SWE.6 unit/integration test) —
     # adopted 2026-06 to model the right side of the V (tests verifying
@@ -19,7 +20,7 @@ sources:
   - path: safety/stpa
     format: stpa-yaml
   - path: safety/stpa-sec
-    format: stpa-yaml
+    format: generic-yaml
   - path: safety/requirements
     format: generic-yaml
     layout: per-id

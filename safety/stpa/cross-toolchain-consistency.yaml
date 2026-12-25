@@ -14,12 +14,13 @@
 #   Component Model: commit deb0b0a (2025-05-19)
 #   WASI: v0.2.3 (2024-12-17)
 
-cross-toolchain-hazards:
+hazards:
   # =========================================================================
   # XH-1: Meld ↔ Kiln element size disagreement
   # =========================================================================
   - id: XH-1
     title: Canonical ABI element size disagreement (Meld ↔ Kiln)
+    losses: [L-1, L-4]
     tools: [meld, kiln]
     description: >
       Meld lowers components to core modules at build time, computing
@@ -51,6 +52,7 @@ cross-toolchain-hazards:
   # =========================================================================
   - id: XH-3
     title: Canonical ABI element size disagreement (Synth ↔ kiln-builtins)
+    losses: [L-1, L-4]
     tools: [synth, kiln-builtins]
     description: >
       Synth compiles Meld-lowered core modules to native ELF for gale.
@@ -83,6 +85,7 @@ cross-toolchain-hazards:
   # =========================================================================
   - id: XH-4
     title: String encoding disagreement (Meld, Kiln, Synth)
+    losses: [L-1, L-4]
     tools: [meld, kiln, synth]
     description: >
       Each tool implements string transcoding (UTF-8, UTF-16, Latin-1)
@@ -107,6 +110,7 @@ cross-toolchain-hazards:
   # =========================================================================
   - id: XH-5
     title: Record field alignment disagreement (Meld, Kiln, Synth)
+    losses: [L-1, L-4]
     tools: [meld, kiln, synth]
     description: >
       The canonical ABI spec's align_up function must be implemented
@@ -129,6 +133,7 @@ cross-toolchain-hazards:
   # =========================================================================
   - id: XH-6
     title: Meld fusion output format versioning (Meld ↔ Kiln)
+    losses: [L-1, L-4]
     tools: [meld, kiln]
     description: >
       Meld produces fused core modules with a specific encoding of
@@ -167,6 +172,7 @@ cross-toolchain-hazards:
   # =========================================================================
   - id: XH-7
     title: kiln-builtins ABI stability (Synth ↔ kiln-builtins)
+    losses: [L-1, L-4]
     tools: [synth, kiln-builtins]
     description: >
       Synth generates native code that calls kiln-builtins host

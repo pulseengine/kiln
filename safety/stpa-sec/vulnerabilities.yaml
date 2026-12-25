@@ -6,583 +6,910 @@
 # Kiln codebase and identifies existing or required mitigations. This provides
 # traceability from security hazards to implementation artifacts.
 #
-# Status values:
+# A vulnerability (V-n) is a sec-scenario. A mitigation (MIT-n.m) is a
+# sec-constraint that prevents the hazard SH-n and traces to V-n.
+#
+# Values of the field mitigation-status:
 #   - mitigated: Mitigation is implemented and tested
 #   - partial: Some mitigation exists but gaps remain
 #   - unmitigated: No mitigation in place; requires implementation
 #   - not-applicable: Hazard does not apply in current configuration
 
-vulnerabilities:
+artifacts:
   # ===========================================================================
   # SH-1: Bounds check bypass via memory64 address truncation
   # ===========================================================================
   - id: V-1
-    security-hazard: SH-1
+    type: sec-scenario
     title: Memory64 address truncation in bounds check
-    code-locations:
-      - file: kiln-runtime/src/execution/memory.rs
-        description: >
-          Memory load/store bounds check functions. Must verify that all
-          address arithmetic uses u64 when the memory is memory64 (index
-          type i64). Check for any "as u32" or "as usize" casts on 32-bit
-          platforms that could silently truncate 64-bit addresses.
-      - file: kiln-runtime/src/instruction_parser.rs
-        description: >
-          Instruction decoding for memory instructions. The memarg offset
-          field is u64 for memory64. Verify that the decoded offset is
-          stored and propagated as u64, not truncated to u32.
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Main instruction dispatch. Memory access instructions must pass
-          the full 64-bit effective address to the bounds check, not a
-          truncated version.
-    mitigations:
-      - id: MIT-1.1
-        description: >
-          All memory bounds check functions must use u64 arithmetic when
-          operating on memory64 memories. The effective address type must
-          be u64, not usize (which is u32 on 32-bit embedded platforms).
-        status: unmitigated
-        priority: critical
-      - id: MIT-1.2
-        description: >
-          Add compile-time assertions or clippy lints to detect u64-to-u32
-          truncation in memory access code paths. Consider a newtype wrapper
-          (EffectiveAddress(u64)) that prevents accidental truncation.
-        status: unmitigated
-        priority: high
-      - id: MIT-1.3
-        description: >
-          Platform-aware memory allocation limits: on no_std platforms,
-          reject memory64 declarations with initial/maximum sizes exceeding
-          the platform's physical memory. This must be checked at module
-          validation time, not at allocation time.
-        status: unmitigated
-        priority: critical
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/memory.rs
+          description: >
+            Memory load/store bounds check functions. Must verify that all
+            address arithmetic uses u64 when the memory is memory64 (index
+            type i64). Check for any "as u32" or "as usize" casts on 32-bit
+            platforms that could silently truncate 64-bit addresses.
+        - file: kiln-runtime/src/instruction_parser.rs
+          description: >
+            Instruction decoding for memory instructions. The memarg offset
+            field is u64 for memory64. Verify that the decoded offset is
+            stored and propagated as u64, not truncated to u32.
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Main instruction dispatch. Memory access instructions must pass
+            the full 64-bit effective address to the bounds check, not a
+            truncated version.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-1}
+
+  - id: MIT-1.1
+    type: sec-constraint
+    title: Bounds checks on memory64 use u64 arithmetic
+    status: draft
+    description: >
+      All memory bounds check functions must use u64 arithmetic when
+      operating on memory64 memories. The effective address type must
+      be u64, not usize (which is u32 on 32-bit embedded platforms).
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-1}
+      - {type: traces-to, target: V-1}
+
+  - id: MIT-1.2
+    type: sec-constraint
+    title: Detect u64 to u32 truncation in memory access code
+    status: draft
+    description: >
+      Add compile-time assertions or clippy lints to detect u64-to-u32
+      truncation in memory access code paths. Consider a newtype wrapper
+      (EffectiveAddress(u64)) that prevents accidental truncation.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-1}
+      - {type: traces-to, target: V-1}
+
+  - id: MIT-1.3
+    type: sec-constraint
+    title: Reject memory64 sizes beyond the platform memory at validation
+    status: draft
+    description: >
+      Platform-aware memory allocation limits: on no_std platforms,
+      reject memory64 declarations with initial/maximum sizes exceeding
+      the platform's physical memory. This must be checked at module
+      validation time, not at allocation time.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-1}
+      - {type: traces-to, target: V-1}
 
   # ===========================================================================
   # SH-2: Type confusion via incorrect GC casting
   # ===========================================================================
   - id: V-2
-    security-hazard: SH-2
+    type: sec-scenario
     title: GC type hierarchy traversal in ref.cast and br_on_cast
-    code-locations:
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Execution of ref.cast and br_on_cast instructions. The runtime
-          type of the reference must be checked against the full subtype
-          hierarchy, not just the immediate parent type. The subtype check
-          function must handle arbitrary depth.
-      - file: kiln-runtime/src/types.rs
-        description: >
-          Type definitions and subtype relationships. The GC type hierarchy
-          (structref <: eqref <: anyref, arrayref <: eqref <: anyref) must
-          be correctly represented and queryable.
-    mitigations:
-      - id: MIT-2.1
-        description: >
-          Implement transitive subtype checking: is_subtype(a, b) must walk
-          the full supertype chain from a to root, checking for b at each
-          step. Use pre-computed supertype arrays (Cohen's display) for O(1)
-          subtype checks if the type hierarchy is known at validation time.
-        status: unmitigated
-        priority: critical
-      - id: MIT-2.2
-        description: >
-          Add fuzz tests that generate random type hierarchies and verify
-          that ref.cast produces correct results for all type pairs. The
-          oracle is: cast succeeds iff source type is a (transitive) subtype
-          of target type.
-        status: unmitigated
-        priority: high
-      - id: MIT-2.3
-        description: >
-          Validate struct field access (struct.get, struct.set) after a
-          successful cast: verify that the field index is within the bounds
-          of the *cast-to* type's field count, not the original type's.
-        status: unmitigated
-        priority: critical
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Execution of ref.cast and br_on_cast instructions. The runtime
+            type of the reference must be checked against the full subtype
+            hierarchy, not just the immediate parent type. The subtype check
+            function must handle arbitrary depth.
+        - file: kiln-runtime/src/types.rs
+          description: >
+            Type definitions and subtype relationships. The GC type hierarchy
+            (structref <: eqref <: anyref, arrayref <: eqref <: anyref) must
+            be correctly represented and queryable.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-2}
+
+  - id: MIT-2.1
+    type: sec-constraint
+    title: Subtype checks walk the whole supertype chain
+    status: draft
+    description: >
+      Implement transitive subtype checking: is_subtype(a, b) must walk
+      the full supertype chain from a to root, checking for b at each
+      step. Use pre-computed supertype arrays (Cohen's display) for O(1)
+      subtype checks if the type hierarchy is known at validation time.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-2}
+      - {type: traces-to, target: V-2}
+
+  - id: MIT-2.2
+    type: sec-constraint
+    title: Fuzz ref.cast over random type hierarchies
+    status: draft
+    description: >
+      Add fuzz tests that generate random type hierarchies and verify
+      that ref.cast produces correct results for all type pairs. The
+      oracle is: cast succeeds iff source type is a (transitive) subtype
+      of target type.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-2}
+      - {type: traces-to, target: V-2}
+
+  - id: MIT-2.3
+    type: sec-constraint
+    title: Field access is bounded by the field count of the cast-to type
+    status: draft
+    description: >
+      Validate struct field access (struct.get, struct.set) after a
+      successful cast: verify that the field index is within the bounds
+      of the *cast-to* type's field count, not the original type's.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-2}
+      - {type: traces-to, target: V-2}
 
   # ===========================================================================
   # SH-3: Resource exhaustion via unbounded GC allocation in no_std
   # ===========================================================================
   - id: V-3
-    security-hazard: SH-3
+    type: sec-scenario
     title: GC heap allocation pool exhaustion in no_std
-    code-locations:
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Execution of struct.new, array.new, array.new_default, and
-          array.new_fixed instructions. Each creates a new heap object
-          that must be allocated from the bounded pool.
-      - file: kiln-foundation/src/memory/
-        description: >
-          The safe_managed_alloc! macro and capability-based allocation
-          system. GC heap objects must be tracked as a separate budget
-          category or have explicit limits.
-    mitigations:
-      - id: MIT-3.1
-        description: >
-          Introduce a configurable GC heap object limit (max_gc_objects)
-          separate from the linear memory limit. When the limit is reached,
-          struct.new and array.new must trap with a resource exhaustion
-          error, not silently fail or corrupt the allocation pool.
-        status: unmitigated
-        priority: critical
-      - id: MIT-3.2
-        description: >
-          In no_std mode, track GC heap object count and total GC heap
-          bytes as part of the per-crate budget in safe_managed_alloc!.
-          Report GC heap usage in the fuel/budget diagnostics.
-        status: unmitigated
-        priority: high
-      - id: MIT-3.3
-        description: >
-          Consider reference-counting cycle detection for no_std mode:
-          when GC heap utilization exceeds a threshold (e.g., 80% of
-          max_gc_objects), run a mark-sweep pass to identify unreachable
-          objects. This is optional but recommended for long-running
-          embedded systems.
-        status: unmitigated
-        priority: medium
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Execution of struct.new, array.new, array.new_default, and
+            array.new_fixed instructions. Each creates a new heap object
+            that must be allocated from the bounded pool.
+        - file: kiln-foundation/src/memory/
+          description: >
+            The safe_managed_alloc! macro and capability-based allocation
+            system. GC heap objects must be tracked as a separate budget
+            category or have explicit limits.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-3}
+
+  - id: MIT-3.1
+    type: sec-constraint
+    title: A limit on GC heap objects that traps when reached
+    status: draft
+    description: >
+      Introduce a configurable GC heap object limit (max_gc_objects)
+      separate from the linear memory limit. When the limit is reached,
+      struct.new and array.new must trap with a resource exhaustion
+      error, not silently fail or corrupt the allocation pool.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-3}
+      - {type: traces-to, target: V-3}
+
+  - id: MIT-3.2
+    type: sec-constraint
+    title: Count GC heap use in the per-crate budget
+    status: draft
+    description: >
+      In no_std mode, track GC heap object count and total GC heap
+      bytes as part of the per-crate budget in safe_managed_alloc!.
+      Report GC heap usage in the fuel/budget diagnostics.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-3}
+      - {type: traces-to, target: V-3}
+
+  - id: MIT-3.3
+    type: sec-constraint
+    title: Reclaim unreachable GC objects in no_std
+    status: draft
+    description: >
+      Consider reference-counting cycle detection for no_std mode:
+      when GC heap utilization exceeds a threshold (e.g., 80% of
+      max_gc_objects), run a mark-sweep pass to identify unreachable
+      objects. This is optional but recommended for long-running
+      embedded systems.
+    fields:
+      mitigation-status: unmitigated
+      priority: medium
+    links:
+      - {type: prevents-sec-hazard, target: SH-3}
+      - {type: traces-to, target: V-3}
 
   # ===========================================================================
   # SH-4: Timing side channels in atomic operations
   # ===========================================================================
   - id: V-4
-    security-hazard: SH-4
+    type: sec-scenario
     title: Timing variation in atomic memory operations
-    code-locations:
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Execution of atomic.wait, atomic.notify, and atomic RMW
-          instructions. Timing must be constant-time or at least not
-          dependent on the value of shared memory at the target address.
-      - file: kiln-runtime/src/execution/memory.rs
-        description: >
-          Shared memory access functions. Lock acquisition time for
-          Mutex-based atomic emulation may vary based on contention.
-    mitigations:
-      - id: MIT-4.1
-        description: >
-          In single-threaded mode, atomic.wait must return immediately
-          (constant-time) without checking the memory value first. The
-          spec allows returning 1 ("not-equal") unconditionally in
-          single-threaded contexts, which eliminates the timing channel.
-        status: unmitigated
-        priority: medium
-      - id: MIT-4.2
-        description: >
-          Document the timing side-channel risk in the security model.
-          For high-assurance deployments, recommend disabling shared
-          memory and atomics features entirely via a configuration flag
-          (e.g., disable_threads feature flag).
-        status: unmitigated
-        priority: low
-      - id: MIT-4.3
-        description: >
-          Ensure atomic RMW operations use constant-time comparison for
-          cmpxchg to prevent timing leakage of the expected value. Use
-          platform-specific constant-time comparison intrinsics where
-          available.
-        status: unmitigated
-        priority: medium
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Execution of atomic.wait, atomic.notify, and atomic RMW
+            instructions. Timing must be constant-time or at least not
+            dependent on the value of shared memory at the target address.
+        - file: kiln-runtime/src/execution/memory.rs
+          description: >
+            Shared memory access functions. Lock acquisition time for
+            Mutex-based atomic emulation may vary based on contention.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-4}
+
+  - id: MIT-4.1
+    type: sec-constraint
+    title: Single-threaded atomic.wait answers at once
+    status: draft
+    description: >
+      Dropped. It asked atomic.wait to return 1 ("not-equal") without reading
+      the memory, and said the specification allows that in single-threaded
+      contexts. The threads proposal does not: 1 is only for a value that
+      differs.
+    fields:
+      mitigation-status: not-applicable
+      priority: medium
+    links:
+      - {type: prevents-sec-hazard, target: SH-4}
+      - {type: traces-to, target: V-4}
+
+  - id: MIT-4.2
+    type: sec-constraint
+    title: Document the timing risk and offer to switch atomics off
+    status: draft
+    description: >
+      Document the timing side-channel risk in the security model.
+      For high-assurance deployments, recommend disabling shared
+      memory and atomics features entirely via a configuration flag
+      (e.g., disable_threads feature flag).
+    fields:
+      mitigation-status: unmitigated
+      priority: low
+    links:
+      - {type: prevents-sec-hazard, target: SH-4}
+      - {type: traces-to, target: V-4}
+
+  - id: MIT-4.3
+    type: sec-constraint
+    title: cmpxchg compares in constant time
+    status: draft
+    description: >
+      Ensure atomic RMW operations use constant-time comparison for
+      cmpxchg to prevent timing leakage of the expected value. Use
+      platform-specific constant-time comparison intrinsics where
+      available.
+    fields:
+      mitigation-status: unmitigated
+      priority: medium
+    links:
+      - {type: prevents-sec-hazard, target: SH-4}
+      - {type: traces-to, target: V-4}
 
   # ===========================================================================
   # SH-5: Stack overflow via deeply nested blocks/calls
   # ===========================================================================
   - id: V-5
-    security-hazard: SH-5
+    type: sec-scenario
     title: Stack overflow from deep nesting or recursion
-    code-locations:
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Call stack depth check before call/call_indirect/call_ref.
-          Also: label stack depth check when entering block/loop/if/
-          try_table. Both stacks must be bounded.
-      - file: kiln-runtime/src/instruction_parser.rs
-        description: >
-          Validation of nested block depth during module validation.
-          The validator should reject modules with nesting depth exceeding
-          a configurable limit (e.g., 1000) at validation time, before
-          execution begins.
-    mitigations:
-      - id: MIT-5.1
-        description: >
-          Enforce configurable maximum call stack depth (default: 1000)
-          checked before every call instruction. The check must occur
-          before any stack frame is allocated, so overflow is detected
-          before corruption can occur.
-        status: partial
-        priority: critical
-        note: >
-          Call depth checking exists (UCA-E-5) but label stack depth
-          for nested blocks may not be separately bounded.
-      - id: MIT-5.2
-        description: >
-          Enforce configurable maximum block nesting depth at validation
-          time. Reject modules that declare functions with block nesting
-          exceeding the limit. This is a defense-in-depth measure that
-          prevents adversarial modules from reaching the runtime check.
-        status: unmitigated
-        priority: high
-      - id: MIT-5.3
-        description: >
-          Ensure the label stack (for block/loop/if targets) uses
-          BoundedVec with a capacity derived from the maximum nesting
-          depth, so overflow is detected by the bounded collection
-          rather than by host stack overflow or memory corruption.
-        status: unmitigated
-        priority: high
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Call stack depth check before call/call_indirect/call_ref.
+            Also: label stack depth check when entering block/loop/if/
+            try_table. Both stacks must be bounded.
+        - file: kiln-runtime/src/instruction_parser.rs
+          description: >
+            Validation of nested block depth during module validation.
+            The validator should reject modules with nesting depth exceeding
+            a configurable limit (e.g., 1000) at validation time, before
+            execution begins.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-5}
+
+  - id: MIT-5.1
+    type: sec-constraint
+    title: A call depth limit checked before every call
+    status: draft
+    description: >
+      Enforce configurable maximum call stack depth (default: 1000)
+      checked before every call instruction. The check must occur
+      before any stack frame is allocated, so overflow is detected
+      before corruption can occur.
+    fields:
+      mitigation-status: partial
+      priority: critical
+      note: >
+        Call depth checking exists (UCA-E-5) but label stack depth
+        for nested blocks may not be separately bounded.
+    links:
+      - {type: prevents-sec-hazard, target: SH-5}
+      - {type: traces-to, target: V-5}
+
+  - id: MIT-5.2
+    type: sec-constraint
+    title: A block nesting limit checked at validation
+    status: draft
+    description: >
+      Enforce configurable maximum block nesting depth at validation
+      time. Reject modules that declare functions with block nesting
+      exceeding the limit. This is a defense-in-depth measure that
+      prevents adversarial modules from reaching the runtime check.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-5}
+      - {type: traces-to, target: V-5}
+
+  - id: MIT-5.3
+    type: sec-constraint
+    title: The label stack is a bounded collection
+    status: draft
+    description: >
+      Ensure the label stack (for block/loop/if targets) uses
+      BoundedVec with a capacity derived from the maximum nesting
+      depth, so overflow is detected by the bounded collection
+      rather than by host stack overflow or memory corruption.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-5}
+      - {type: traces-to, target: V-5}
 
   # ===========================================================================
   # SH-6: Integer overflow in wide arithmetic affecting control flow
   # ===========================================================================
   - id: V-6
-    security-hazard: SH-6
+    type: sec-scenario
     title: Wide arithmetic (128-bit) computation errors
-    code-locations:
-      - file: kiln-runtime/src/execution/engine.rs
-        description: >
-          Execution of i64.mul_wide_s, i64.mul_wide_u, i64.add128,
-          i64.sub128 instructions. The 128-bit result must be split
-          correctly into high and low 64-bit words with correct carry
-          propagation and sign extension.
-      - file: kiln-runtime/src/instruction_parser.rs
-        description: >
-          Decoding of wide arithmetic opcodes (0xFC prefix). The
-          instruction must be correctly identified and dispatched to
-          the wide arithmetic handler.
-    mitigations:
-      - id: MIT-6.1
-        description: >
-          Implement wide arithmetic using Rust's native u128/i128 types
-          for the intermediate computation, then split into (high, low)
-          u64 pair. This leverages the compiler's correct 128-bit
-          arithmetic rather than implementing manual carry propagation.
-        status: unmitigated
-        priority: high
-      - id: MIT-6.2
-        description: >
-          Add exhaustive edge-case tests for wide arithmetic: boundary
-          values (0, 1, -1, i64::MAX, i64::MIN, u64::MAX), carry
-          propagation cases, sign extension for signed variants, and
-          overflow behavior for add128/sub128.
-        status: unmitigated
-        priority: high
-      - id: MIT-6.3
-        description: >
-          In ASIL-D mode, consider formal verification (Kani proofs)
-          for wide arithmetic operations. The specification is small
-          enough to verify exhaustively for representative input classes.
-        status: unmitigated
-        priority: medium
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/execution/engine.rs
+          description: >
+            Execution of i64.mul_wide_s, i64.mul_wide_u, i64.add128,
+            i64.sub128 instructions. The 128-bit result must be split
+            correctly into high and low 64-bit words with correct carry
+            propagation and sign extension.
+        - file: kiln-runtime/src/instruction_parser.rs
+          description: >
+            Decoding of wide arithmetic opcodes (0xFC prefix). The
+            instruction must be correctly identified and dispatched to
+            the wide arithmetic handler.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-6}
+
+  - id: MIT-6.1
+    type: sec-constraint
+    title: Wide arithmetic uses native 128-bit integer types
+    status: draft
+    description: >
+      Implement wide arithmetic using Rust's native u128/i128 types
+      for the intermediate computation, then split into (high, low)
+      u64 pair. This leverages the compiler's correct 128-bit
+      arithmetic rather than implementing manual carry propagation.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-6}
+      - {type: traces-to, target: V-6}
+
+  - id: MIT-6.2
+    type: sec-constraint
+    title: Edge-case tests for wide arithmetic
+    status: draft
+    description: >
+      Add exhaustive edge-case tests for wide arithmetic: boundary
+      values (0, 1, -1, i64::MAX, i64::MIN, u64::MAX), carry
+      propagation cases, sign extension for signed variants, and
+      overflow behavior for add128/sub128.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-6}
+      - {type: traces-to, target: V-6}
+
+  - id: MIT-6.3
+    type: sec-constraint
+    title: Kani proofs for wide arithmetic in ASIL-D mode
+    status: draft
+    description: >
+      In ASIL-D mode, consider formal verification (Kani proofs)
+      for wide arithmetic operations. The specification is small
+      enough to verify exhaustively for representative input classes.
+    fields:
+      mitigation-status: unmitigated
+      priority: medium
+    links:
+      - {type: prevents-sec-hazard, target: SH-6}
+      - {type: traces-to, target: V-6}
 
   # ===========================================================================
   # SH-7: ABI mismatch between Synth-compiled code and kiln-builtins
   # ===========================================================================
   - id: V-7
-    security-hazard: SH-7
+    type: sec-scenario
     title: Synth-to-kiln-builtins ABI mismatch
-    code-locations:
-      - file: kiln-builtins/src/abi.rs
-        description: >
-          The C ABI surface that kiln-builtins exposes to Synth-compiled
-          native code. Argument register assignments, struct passing
-          conventions, and return value encoding must exactly match what
-          Synth generates.
-      - file: kiln-builtins/src/intrinsics/
-        description: >
-          Host intrinsic implementations called by Synth-compiled code.
-          Each intrinsic reads arguments from the ABI-defined locations.
-          Mismatch causes wrong values to be read or written.
-    mitigations:
-      - id: MIT-7.1
-        description: >
-          Define the Synth-to-kiln-builtins ABI as a versioned, machine-
-          readable specification (e.g., a shared header or bindgen input).
-          Both Synth and kiln-builtins must be generated from or validated
-          against this single specification. Version the ABI with a magic
-          number checked at load time.
-        status: unmitigated
-        priority: critical
-      - id: MIT-7.2
-        description: >
-          Add end-to-end ABI conformance tests: compile known modules with
-          Synth, execute on gale with kiln-builtins, and verify that
-          argument values, return values, and memory operations match
-          expected results. Cover all intrinsic functions and all supported
-          target architectures (ARM, RISC-V, x86-64).
-        status: unmitigated
-        priority: high
-      - id: MIT-7.3
-        description: >
-          Include an ABI version check in the kiln-builtins initialization
-          path. Synth-compiled ELF binaries embed the ABI version they
-          were compiled against. kiln-builtins refuses to execute binaries
-          with a mismatched ABI version, failing loudly rather than
-          silently misinterpreting arguments.
-        status: unmitigated
-        priority: critical
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-builtins/src/abi.rs
+          description: >
+            The C ABI surface that kiln-builtins exposes to Synth-compiled
+            native code. Argument register assignments, struct passing
+            conventions, and return value encoding must exactly match what
+            Synth generates.
+        - file: kiln-builtins/src/intrinsics/
+          description: >
+            Host intrinsic implementations called by Synth-compiled code.
+            Each intrinsic reads arguments from the ABI-defined locations.
+            Mismatch causes wrong values to be read or written.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-7}
+
+  - id: MIT-7.1
+    type: sec-constraint
+    title: One versioned specification of the Synth to kiln-builtins ABI
+    status: draft
+    description: >
+      Define the Synth-to-kiln-builtins ABI as a versioned, machine-
+      readable specification (e.g., a shared header or bindgen input).
+      Both Synth and kiln-builtins must be generated from or validated
+      against this single specification. Version the ABI with a magic
+      number checked at load time.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-7}
+      - {type: traces-to, target: V-7}
+
+  - id: MIT-7.2
+    type: sec-constraint
+    title: End-to-end ABI conformance tests
+    status: draft
+    description: >
+      Add end-to-end ABI conformance tests: compile known modules with
+      Synth, execute on gale with kiln-builtins, and verify that
+      argument values, return values, and memory operations match
+      expected results. Cover all intrinsic functions and all supported
+      target architectures (ARM, RISC-V, x86-64).
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-7}
+      - {type: traces-to, target: V-7}
+
+  - id: MIT-7.3
+    type: sec-constraint
+    title: kiln-builtins refuses a binary with another ABI version
+    status: draft
+    description: >
+      Include an ABI version check in the kiln-builtins initialization
+      path. Synth-compiled ELF binaries embed the ABI version they
+      were compiled against. kiln-builtins refuses to execute binaries
+      with a mismatched ABI version, failing loudly rather than
+      silently misinterpreting arguments.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-7}
+      - {type: traces-to, target: V-7}
 
   # ===========================================================================
   # SH-8: Capability escalation through Meld component fusion
   # ===========================================================================
   - id: V-8
-    security-hazard: SH-8
+    type: sec-scenario
     title: Capability escalation through Meld fusion wiring
-    code-locations:
-      - file: kiln-component/src/linker.rs
-        description: >
-          The Kiln-side linker that resolves remaining host/WASI imports
-          after Meld fusion. Must verify that the fused module's import
-          set does not exceed the union of capabilities authorized for
-          the original components.
-      - file: kiln-wasi/src/dispatcher.rs
-        description: >
-          WASI capability dispatcher. Must enforce per-component capability
-          sets even after fusion has flattened the component graph into
-          core modules.
-    mitigations:
-      - id: MIT-8.1
-        description: >
-          Meld must emit a capability manifest alongside the fused core
-          module, listing which original component each import originated
-          from and what capabilities were authorized. Kiln's linker
-          validates this manifest against the host's capability policy
-          before instantiation.
-        status: unmitigated
-        priority: critical
-      - id: MIT-8.2
-        description: >
-          Add integration tests that verify capability boundaries survive
-          fusion: create a two-component graph where component A has
-          clock-only capabilities and component B has filesystem
-          capabilities. After fusion, verify that code paths originating
-          from A cannot reach filesystem imports.
-        status: unmitigated
-        priority: high
-      - id: MIT-8.3
-        description: >
-          Implement a post-fusion capability audit in Kiln that traces
-          each import in the fused module back to its originating
-          component and verifies the capability authorization chain.
-          Log warnings for any import that cannot be traced.
-        status: unmitigated
-        priority: medium
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-component/src/linker.rs
+          description: >
+            The Kiln-side linker that resolves remaining host/WASI imports
+            after Meld fusion. Must verify that the fused module's import
+            set does not exceed the union of capabilities authorized for
+            the original components.
+        - file: kiln-wasi/src/dispatcher.rs
+          description: >
+            WASI capability dispatcher. Must enforce per-component capability
+            sets even after fusion has flattened the component graph into
+            core modules.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-8}
+
+  - id: MIT-8.1
+    type: sec-constraint
+    title: Meld emits a capability manifest that the linker checks
+    status: draft
+    description: >
+      Meld must emit a capability manifest alongside the fused core
+      module, listing which original component each import originated
+      from and what capabilities were authorized. Kiln's linker
+      validates this manifest against the host's capability policy
+      before instantiation.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-8}
+      - {type: traces-to, target: V-8}
+
+  - id: MIT-8.2
+    type: sec-constraint
+    title: Tests that capability boundaries survive fusion
+    status: draft
+    description: >
+      Add integration tests that verify capability boundaries survive
+      fusion: create a two-component graph where component A has
+      clock-only capabilities and component B has filesystem
+      capabilities. After fusion, verify that code paths originating
+      from A cannot reach filesystem imports.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-8}
+      - {type: traces-to, target: V-8}
+
+  - id: MIT-8.3
+    type: sec-constraint
+    title: A capability audit after fusion
+    status: draft
+    description: >
+      Implement a post-fusion capability audit in Kiln that traces
+      each import in the fused module back to its originating
+      component and verifies the capability authorization chain.
+      Log warnings for any import that cannot be traced.
+    fields:
+      mitigation-status: unmitigated
+      priority: medium
+    links:
+      - {type: prevents-sec-hazard, target: SH-8}
+      - {type: traces-to, target: V-8}
 
   # ===========================================================================
   # SH-9: Resource handle forgery via crafted handle values
   # ===========================================================================
   - id: V-9
-    security-hazard: SH-9
+    type: sec-scenario
     title: Resource handle forgery in RFC #46 intrinsics
-    code-locations:
-      - file: kiln-component/src/components/resource_management.rs
-        description: >
-          Resource table implementation for thing_new, thing_rep, and
-          thing_drop. Must validate that the calling component owns the
-          handle and that the handle's generation counter matches the
-          current slot generation (to detect use-after-free). Must also
-          verify resource type consistency (a handle created for type A
-          cannot be used with thing_rep for type B).
-      - file: kiln-builtins/src/intrinsics/
-        description: >
-          Host intrinsic entry points for __wasm_import_<iface>_thing_new,
-          thing_rep, and thing_drop. These must pass the calling
-          component's identity to the resource table for ownership checks.
-    mitigations:
-      - id: MIT-9.1
-        description: >
-          Implement generation-counted handles: each resource table slot
-          contains a generation counter that increments on each drop. A
-          handle encodes both the slot index and the generation. thing_rep
-          and thing_drop validate that the handle's generation matches the
-          slot's current generation, rejecting stale (use-after-free)
-          handles with an explicit trap.
-        status: unmitigated
-        priority: critical
-      - id: MIT-9.2
-        description: >
-          Implement per-component handle ownership: the resource table
-          tags each slot with the creating component's instance ID.
-          thing_rep and thing_drop verify that the calling component
-          matches the owning component. Cross-component resource access
-          is only permitted through explicit resource transfer operations
-          defined by the Component Model.
-        status: unmitigated
-        priority: critical
-      - id: MIT-9.3
-        description: >
-          Implement resource type tagging: each handle slot records the
-          resource type (interface + type name) it was created for.
-          thing_rep and thing_drop verify that the requested interface
-          matches the slot's type tag, preventing type-confused resource
-          access.
-        status: unmitigated
-        priority: high
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-component/src/components/resource_management.rs
+          description: >
+            Resource table implementation for thing_new, thing_rep, and
+            thing_drop. Must validate that the calling component owns the
+            handle and that the handle's generation counter matches the
+            current slot generation (to detect use-after-free). Must also
+            verify resource type consistency (a handle created for type A
+            cannot be used with thing_rep for type B).
+        - file: kiln-builtins/src/intrinsics/
+          description: >
+            Host intrinsic entry points for __wasm_import_<iface>_thing_new,
+            thing_rep, and thing_drop. These must pass the calling
+            component's identity to the resource table for ownership checks.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-9}
+
+  - id: MIT-9.1
+    type: sec-constraint
+    title: Resource handles carry a generation count
+    status: draft
+    description: >
+      Implement generation-counted handles: each resource table slot
+      contains a generation counter that increments on each drop. A
+      handle encodes both the slot index and the generation. thing_rep
+      and thing_drop validate that the handle's generation matches the
+      slot's current generation, rejecting stale (use-after-free)
+      handles with an explicit trap.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-9}
+      - {type: traces-to, target: V-9}
+
+  - id: MIT-9.2
+    type: sec-constraint
+    title: Each resource handle belongs to one component instance
+    status: draft
+    description: >
+      Implement per-component handle ownership: the resource table
+      tags each slot with the creating component's instance ID.
+      thing_rep and thing_drop verify that the calling component
+      matches the owning component. Cross-component resource access
+      is only permitted through explicit resource transfer operations
+      defined by the Component Model.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-9}
+      - {type: traces-to, target: V-9}
+
+  - id: MIT-9.3
+    type: sec-constraint
+    title: Each resource handle slot records its resource type
+    status: draft
+    description: >
+      Implement resource type tagging: each handle slot records the
+      resource type (interface + type name) it was created for.
+      thing_rep and thing_drop verify that the requested interface
+      matches the slot's type tag, preventing type-confused resource
+      access.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-9}
+      - {type: traces-to, target: V-9}
 
   # ===========================================================================
   # SH-10: Stream buffer overflow via attacker-controlled length
   # ===========================================================================
   - id: V-10
-    security-hazard: SH-10
+    type: sec-scenario
     title: Stream buffer overflow in RFC #46 stream intrinsics
-    code-locations:
-      - file: kiln-builtins/src/intrinsics/
-        description: >
-          Host intrinsic implementations for stream_<type>_read and
-          stream_<type>_write. These accept (stream, memory, buffer,
-          length) parameters and must validate that the range
-          [buffer, buffer + length) falls entirely within the guest's
-          linear memory before performing any read or write.
-      - file: kiln-runtime/src/execution/memory.rs
-        description: >
-          Memory bounds checking functions. Stream intrinsics must use
-          the same bounds check path as regular load/store instructions,
-          ensuring consistent validation. The check must handle u32
-          overflow in buffer + length computation.
-    mitigations:
-      - id: MIT-10.1
-        description: >
-          Validate buffer bounds before any stream I/O: compute
-          buffer + length using checked arithmetic (u32::checked_add or
-          u64::checked_add for memory64). If the addition overflows or
-          the result exceeds memory.size, trap immediately before any
-          data is transferred. The check must occur in the host intrinsic
-          before calling into any platform I/O.
-        status: unmitigated
-        priority: critical
-      - id: MIT-10.2
-        description: >
-          Reuse the existing memory bounds check infrastructure from
-          load/store instruction execution for stream intrinsics, rather
-          than implementing a separate check. This ensures consistency
-          and reduces the risk of divergent validation logic. Create a
-          shared validate_memory_range(memory_index, offset, length)
-          function used by both instruction execution and stream
-          intrinsics.
-        status: unmitigated
-        priority: high
-      - id: MIT-10.3
-        description: >
-          Add fuzz tests that exercise stream_read and stream_write with
-          adversarial (buffer, length) pairs: buffer near memory end,
-          length = u32::MAX, buffer + length overflowing u32, zero-length
-          reads/writes, and buffer = 0 with length exceeding memory size.
-          The oracle is: no out-of-bounds access occurs and the intrinsic
-          either succeeds (for valid ranges) or traps (for invalid ranges).
-        status: unmitigated
-        priority: high
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-builtins/src/intrinsics/
+          description: >
+            Host intrinsic implementations for stream_<type>_read and
+            stream_<type>_write. These accept (stream, memory, buffer,
+            length) parameters and must validate that the range
+            [buffer, buffer + length) falls entirely within the guest's
+            linear memory before performing any read or write.
+        - file: kiln-runtime/src/execution/memory.rs
+          description: >
+            Memory bounds checking functions. Stream intrinsics must use
+            the same bounds check path as regular load/store instructions,
+            ensuring consistent validation. The check must handle u32
+            overflow in buffer + length computation.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-10}
+
+  - id: MIT-10.1
+    type: sec-constraint
+    title: Check stream buffer bounds before any transfer
+    status: draft
+    description: >
+      Validate buffer bounds before any stream I/O: compute
+      buffer + length using checked arithmetic (u32::checked_add or
+      u64::checked_add for memory64). If the addition overflows or
+      the result exceeds memory.size, trap immediately before any
+      data is transferred. The check must occur in the host intrinsic
+      before calling into any platform I/O.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-10}
+      - {type: traces-to, target: V-10}
+
+  - id: MIT-10.2
+    type: sec-constraint
+    title: Streams and load/store share one bounds check
+    status: draft
+    description: >
+      Reuse the existing memory bounds check infrastructure from
+      load/store instruction execution for stream intrinsics, rather
+      than implementing a separate check. This ensures consistency
+      and reduces the risk of divergent validation logic. Create a
+      shared validate_memory_range(memory_index, offset, length)
+      function used by both instruction execution and stream
+      intrinsics.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-10}
+      - {type: traces-to, target: V-10}
+
+  - id: MIT-10.3
+    type: sec-constraint
+    title: Fuzz stream_read and stream_write with hostile ranges
+    status: draft
+    description: >
+      Add fuzz tests that exercise stream_read and stream_write with
+      adversarial (buffer, length) pairs: buffer near memory end,
+      length = u32::MAX, buffer + length overflowing u32, zero-length
+      reads/writes, and buffer = 0 with length exceeding memory size.
+      The oracle is: no out-of-bounds access occurs and the intrinsic
+      either succeeds (for valid ranges) or traps (for invalid ranges).
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-10}
+      - {type: traces-to, target: V-10}
 
   # ===========================================================================
   # SH-11: Thread sandbox escape via cross-component thread_switch_to
   # ===========================================================================
   - id: V-11
-    security-hazard: SH-11
+    type: sec-scenario
     title: Cross-component thread_switch_to sandbox escape
-    code-locations:
-      - file: kiln-runtime/src/async_runtime.rs
-        description: >
-          The kiln async executor's thread_switch_to implementation.
-          Before performing the context switch, must validate that the
-          target thread_id belongs to the same component instance as
-          the calling thread. The thread table must record the owning
-          component instance ID for each logical thread.
-      - file: kiln-runtime/src/stackless/engine.rs
-        description: >
-          The host intrinsic dispatch path for thread_switch_to. Must
-          pass the current component instance ID to the executor so
-          that ownership validation can occur before the switch.
-      - file: kiln-builtins/src/intrinsics/
-        description: >
-          The kiln-builtins entry point for thread_switch_to on gale
-          targets. Must perform the same ownership validation as the
-          interpreter path, using the task-local component instance ID
-          stored in gale TLS.
-    mitigations:
-      - id: MIT-11.1
-        description: >
-          Implement per-component thread ownership: each entry in the
-          thread table records the component instance ID that created
-          the thread (via thread_new). thread_switch_to must validate
-          that the target thread's owner matches the calling thread's
-          owner. Mismatch causes an immediate trap with a diagnostic
-          message identifying the sandbox violation.
-        status: unmitigated
-        priority: critical
-      - id: MIT-11.2
-        description: >
-          Encode component instance ID into the thread_id handle value
-          (similar to generation-counted resource handles). The thread
-          ID format becomes (instance_id << INDEX_BITS) | thread_index.
-          The executor validates the instance_id component of the handle
-          before performing any lookup, providing defense-in-depth
-          against guessed or forged thread IDs.
-        status: unmitigated
-        priority: high
-      - id: MIT-11.3
-        description: >
-          On gale, configure MPU regions per component instance and
-          verify that thread_switch_to does not change MPU settings
-          to the target thread's configuration if the target belongs
-          to a different component. This provides hardware-enforced
-          isolation as a backstop for the software ownership check.
-        status: unmitigated
-        priority: high
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/async_runtime.rs
+          description: >
+            The kiln async executor's thread_switch_to implementation.
+            Before performing the context switch, must validate that the
+            target thread_id belongs to the same component instance as
+            the calling thread. The thread table must record the owning
+            component instance ID for each logical thread.
+        - file: kiln-runtime/src/stackless/engine.rs
+          description: >
+            The host intrinsic dispatch path for thread_switch_to. Must
+            pass the current component instance ID to the executor so
+            that ownership validation can occur before the switch.
+        - file: kiln-builtins/src/intrinsics/
+          description: >
+            The kiln-builtins entry point for thread_switch_to on gale
+            targets. Must perform the same ownership validation as the
+            interpreter path, using the task-local component instance ID
+            stored in gale TLS.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-11}
+
+  - id: MIT-11.1
+    type: sec-constraint
+    title: thread_switch_to stays inside one component instance
+    status: draft
+    description: >
+      Implement per-component thread ownership: each entry in the
+      thread table records the component instance ID that created
+      the thread (via thread_new). thread_switch_to must validate
+      that the target thread's owner matches the calling thread's
+      owner. Mismatch causes an immediate trap with a diagnostic
+      message identifying the sandbox violation.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-11}
+      - {type: traces-to, target: V-11}
+
+  - id: MIT-11.2
+    type: sec-constraint
+    title: The thread id carries the component instance id
+    status: draft
+    description: >
+      Encode component instance ID into the thread_id handle value
+      (similar to generation-counted resource handles). The thread
+      ID format becomes (instance_id << INDEX_BITS) | thread_index.
+      The executor validates the instance_id component of the handle
+      before performing any lookup, providing defense-in-depth
+      against guessed or forged thread IDs.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-11}
+      - {type: traces-to, target: V-11}
+
+  - id: MIT-11.3
+    type: sec-constraint
+    title: MPU regions per component instance on gale
+    status: draft
+    description: >
+      On gale, configure MPU regions per component instance and
+      verify that thread_switch_to does not change MPU settings
+      to the target thread's configuration if the target belongs
+      to a different component. This provides hardware-enforced
+      isolation as a backstop for the software ownership check.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-11}
+      - {type: traces-to, target: V-11}
 
   # ===========================================================================
   # SH-12: Stream data exfiltration via cross-component handle confusion
   # ===========================================================================
   - id: V-12
-    security-hazard: SH-12
+    type: sec-scenario
     title: Cross-component stream handle confusion
-    code-locations:
-      - file: kiln-runtime/src/async_runtime.rs
-        description: >
-          The kiln async executor's stream_read and stream_write
-          implementations. Before accessing the stream's ring buffer
-          or channel, must validate that the stream handle belongs to
-          the calling component instance. The stream table must record
-          the owning component instance ID for each stream endpoint.
-      - file: kiln-builtins/src/intrinsics/
-        description: >
-          The kiln-builtins entry points for stream_read and
-          stream_write on gale targets. Must perform the same
-          ownership validation as the interpreter path.
-      - file: kiln-component/src/components/resource_management.rs
-        description: >
-          Stream endpoints (writer, reader) are resources tracked in
-          the resource table. The resource table's ownership and
-          generation validation must cover stream handles in addition
-          to user-defined resource handles.
-    mitigations:
-      - id: MIT-12.1
-        description: >
-          Treat stream writer and reader handles as resources in the
-          per-component resource table with full ownership, generation,
-          and type tagging. stream_read and stream_write validate the
-          handle through the resource table's existing validation path
-          (generation check, ownership check, type check) before
-          accessing the underlying channel. This reuses the hardened
-          resource validation from MIT-9.1, MIT-9.2, and MIT-9.3.
-        status: unmitigated
-        priority: critical
-      - id: MIT-12.2
-        description: >
-          On gale, configure MPU regions for stream ring buffers so
-          that each component can only access ring buffers belonging
-          to its own streams. This provides hardware-enforced isolation
-          as a backstop for the software ownership check in MIT-12.1.
-        status: unmitigated
-        priority: high
-      - id: MIT-12.3
-        description: >
-          Add integration tests that verify stream isolation: create
-          two component instances, each with their own stream. Verify
-          that component A cannot read from or write to component B's
-          stream, even when A has the correct handle value. The test
-          must confirm that the ownership check traps with a
-          descriptive error message.
-        status: unmitigated
-        priority: high
+    status: draft
+    fields:
+      code-locations:
+        - file: kiln-runtime/src/async_runtime.rs
+          description: >
+            The kiln async executor's stream_read and stream_write
+            implementations. Before accessing the stream's ring buffer
+            or channel, must validate that the stream handle belongs to
+            the calling component instance. The stream table must record
+            the owning component instance ID for each stream endpoint.
+        - file: kiln-builtins/src/intrinsics/
+          description: >
+            The kiln-builtins entry points for stream_read and
+            stream_write on gale targets. Must perform the same
+            ownership validation as the interpreter path.
+        - file: kiln-component/src/components/resource_management.rs
+          description: >
+            Stream endpoints (writer, reader) are resources tracked in
+            the resource table. The resource table's ownership and
+            generation validation must cover stream handles in addition
+            to user-defined resource handles.
+    links:
+      - {type: leads-to-sec-hazard, target: SH-12}
+
+  - id: MIT-12.1
+    type: sec-constraint
+    title: Stream handles are checked like resource handles
+    status: draft
+    description: >
+      Treat stream writer and reader handles as resources in the
+      per-component resource table with full ownership, generation,
+      and type tagging. stream_read and stream_write validate the
+      handle through the resource table's existing validation path
+      (generation check, ownership check, type check) before
+      accessing the underlying channel. This reuses the hardened
+      resource validation from MIT-9.1, MIT-9.2, and MIT-9.3.
+    fields:
+      mitigation-status: unmitigated
+      priority: critical
+    links:
+      - {type: prevents-sec-hazard, target: SH-12}
+      - {type: traces-to, target: V-12}
+
+  - id: MIT-12.2
+    type: sec-constraint
+    title: MPU regions for stream ring buffers on gale
+    status: draft
+    description: >
+      On gale, configure MPU regions for stream ring buffers so
+      that each component can only access ring buffers belonging
+      to its own streams. This provides hardware-enforced isolation
+      as a backstop for the software ownership check in MIT-12.1.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-12}
+      - {type: traces-to, target: V-12}
+
+  - id: MIT-12.3
+    type: sec-constraint
+    title: Integration tests for stream isolation
+    status: draft
+    description: >
+      Add integration tests that verify stream isolation: create
+      two component instances, each with their own stream. Verify
+      that component A cannot read from or write to component B's
+      stream, even when A has the correct handle value. The test
+      must confirm that the ownership check traps with a
+      descriptive error message.
+    fields:
+      mitigation-status: unmitigated
+      priority: high
+    links:
+      - {type: prevents-sec-hazard, target: SH-12}
+      - {type: traces-to, target: V-12}
