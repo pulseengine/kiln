@@ -39,6 +39,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
           toolchain: stable
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Run the official .wast spec suite
         # Informational until the 15 known gaps (GC-proposal validation strictness +
         # custom-descriptors parsing) are closed; then drop continue-on-error to gate.

@@ -64,6 +64,12 @@ jobs:
         with:
           toolchain: stable
 
+      # For the generator in tool/. cargo-audit below is installed outside it,
+      # with the toolchain set up above.
+      - name: Rust version that builds the generator
+        shell: bash
+        run: bash tool/scripts/pinned-rust.sh
+
       - name: Install cargo-audit
         run: cargo install --locked cargo-audit --version "$CARGO_AUDIT_VERSION"
 

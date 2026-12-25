@@ -19,6 +19,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
           toolchain: stable
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       # The numbers only mean something next to the host they ran on.
       - name: Host
         run: |

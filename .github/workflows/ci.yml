@@ -104,12 +104,9 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          toolchain: stable # Or match your rust-toolchain.toml for building cargo-kiln
-          override: true
-          components: rustfmt
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       # SR-73: every step in this required check can fail. Reports that are
       # informational only live in the non-required "Quality Report" job.
       - name: Check formatting
@@ -131,12 +128,9 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: rustfmt, clippy
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Install and setup cargo-kiln
         run: |
           cargo build --package cargo-kiln
@@ -179,12 +173,9 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: clippy
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Install cargo-kiln
         run: cargo install --path cargo-kiln --force
       - name: Documentation audit (READMEs, metadata, doc coverage)
@@ -218,12 +209,9 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          toolchain: stable # For cargo-kiln. Nightly for UDeps should be handled internally.
-          override: true
-          components: llvm-tools-preview # For coverage
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Install cargo-kiln
         run: |
           cargo build --package cargo-kiln
@@ -255,11 +243,9 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-safety-${{ hashFiles('**/Cargo.lock') }}
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       # SR-73 (maintainer decision 2026-10-22): the safety gate uses precise,
       # compiler-backed facts, not text-search counts. unwrap/expect/panic/
       # unreachable are gated by "Safety Analysis with Clippy".
@@ -296,6 +282,8 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
           toolchain: "1.93.0"
+      - name: Rust version (1.93.0 on purpose, for Verus)
+        run: rustc +1.93.0 --version
       - name: Run Verus verification (StaticVec + StaticQueue + StaticString)
         # --test_output=errors puts a failing proof's test.log in the job log;
         # without it a toolchain launch failure shows only "Exit 1" (SR-79, #615).
@@ -328,15 +316,9 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-extended-${{ hashFiles('**/Cargo.lock') }}
-      - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-        with:
-          profile: minimal
-          # Kani/Miri might need nightly or specific stable. Adjust as needed.
-          # The cargo-kiln should ideally manage this internally.
-          toolchain: stable # Or nightly if Kani/Miri need it directly for cargo-kiln compilation
-          override: true
-          # Add components if they can be installed via rustup and cargo-kiln doesn't handle it
-          # components: miri, kani # (kani might need manual install steps)
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Install and setup cargo-kiln for extended analysis
         run: |
           cargo build --package cargo-kiln
@@ -369,6 +351,9 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - name: Setup Rust targets
         run: rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 || true
       - name: Install cargo-kiln
@@ -398,6 +383,9 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       # SR-73: pinned cargo-audit; fails on any vulnerability in Cargo.lock
       # (unmaintained/unsound warnings are reported, not gating).
       - name: Install cargo-audit
@@ -460,6 +448,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
           toolchain: "1.85.0"
+      - name: Rust version (1.85.0 on purpose)
+        run: rustc +1.85.0 --version
       - name: Check kiln-platform builds on the VxWorks SDK's rustc
         run: cargo +1.85.0 check -p kiln-platform --locked --features real-time,std
       # SR-97: every crate that declares rust-version 1.85.0 builds on 1.85.0,
@@ -529,6 +519,9 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-musl
@@ -620,6 +613,9 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-wasip2
+      - name: Rust version is the one in rust-toolchain.toml
+        shell: bash
+        run: bash scripts/pinned-rust.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-sr129
