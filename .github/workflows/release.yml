@@ -107,10 +107,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
-          toolchain: stable
+          toolchain: "1.100.1" # same as rust-toolchain.toml
           targets: ${{ matrix.target }}
 
-      # rust-toolchain.toml decides, not the `stable` above.
+      # rust-toolchain.toml decides if it ever differs from the version above.
       - name: Show the Rust version that builds
         shell: bash
         run: rustc --version
@@ -283,7 +283,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master; toolchain set in with:
         with:
-          toolchain: stable
+          toolchain: "1.100.1" # same as rust-toolchain.toml
 
       # ── rivet snapshot ───────────────────────────────────────────────
       # Every release carries an audit-ready snapshot of the rivet
