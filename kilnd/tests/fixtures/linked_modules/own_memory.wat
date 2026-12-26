@@ -1,0 +1,15 @@
+(component
+  (core module $A (memory (export "m") 3))
+  (core instance $a (instantiate $A))
+  (alias core export $a "m" (core memory $m))
+  (core instance $x (export "m" (memory $m)))
+  (core module $M
+    (import "a" "m" (memory 1))
+    (memory $own 5)
+    (func (export "run") (result i32)
+      (if (i32.ne (memory.size $own) (i32.const 5)) (then unreachable))
+      (i32.const 0)))
+  (core instance $i (instantiate $M (with "a" (instance $x))))
+  (func $run (result (result)) (canon lift (core func $i "run")))
+  (instance $r (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.6" (instance $r)))

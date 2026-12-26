@@ -66,6 +66,8 @@ pub mod streaming_decoder;
 pub mod streaming_validation;
 pub mod streaming_validator;
 pub mod unified_loader;
+#[cfg(feature = "std")]
+pub mod validate;
 
 // Bounded infrastructure for static memory allocation
 pub mod bounded_decoder_infra;

@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use kiln_error::Result;
+use kiln_error::{Error, Result};
 use kiln_foundation::{
     MemoryProvider,
     bounded::BoundedVec,
@@ -27,6 +27,14 @@ pub fn convert_locals_to_bounded_with_provider(
 
     if locals.is_empty() {
         return Ok(bounded_locals);
+    }
+
+    // The entries are stored as bytes; a type that cannot be read back would
+    // leave its variable, and so the last one of the function, without a place.
+    if locals.iter().any(|ty| ValueType::from_binary(ty.to_binary()).is_err()) {
+        return Err(Error::validation_error(
+            "local variable has a type kiln does not support yet (nullref, nullexternref or nullexnref)",
+        ));
     }
 
     // Group consecutive locals of the same type

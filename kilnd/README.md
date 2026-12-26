@@ -10,11 +10,14 @@ module at build time with [meld](https://github.com/pulseengine/meld) (RFC #46),
 then run with kiln:
 
 ```bash
-meld fuse hello_rust.wasm -o hello_rust.core.wasm
+meld fuse --exports world hello_rust.wasm -o hello_rust.core.wasm
 kiln hello_rust.core.wasm
 ```
 
-Passing a component directly is refused with that instruction.
+kiln does not run unfused components yet: it refuses them before anything runs,
+and names this command. A component that exports two versions of `wasi:cli/run`
+is refused after fusing as well.
+kiln reads files up to 8 MiB.
 
 ## Installation
 
@@ -33,11 +36,15 @@ kiln app.core.wasm
 kiln --invoke add --arg 21 --arg 2 lib.core.wasm
 
 # With resource limits
-kiln --fuel 1000000 --memory 1048576 app.core.wasm
+kiln --fuel 1000000 --memory 2097152 app.core.wasm
 
 # Report the version
 kiln --version
 ```
+
+`--memory` counts per memory, not in total, and `--fuel` does not limit the
+memory for local variables. If you don't trust a program, don't rely on these
+two limits alone.
 
 `kiln --help` lists every option. `--help` and `--version` exit 0; an unknown
 flag exits 2 with usage on stderr.

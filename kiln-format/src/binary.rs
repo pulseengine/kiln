@@ -480,11 +480,11 @@ pub const WASM_SUPPORTED_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 pub const COMPONENT_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
 
 /// Component Model binary format version - 2 bytes version, 2 bytes layer
-/// Version 1.0, Layer 1
-pub const COMPONENT_VERSION: [u8; 4] = [0x01, 0x00, 0x01, 0x00];
+/// Version 13, Layer 1
+pub const COMPONENT_VERSION: [u8; 4] = [0x0d, 0x00, 0x01, 0x00];
 
 /// Component Model version only (first two bytes of version)
-pub const COMPONENT_VERSION_ONLY: [u8; 2] = [0x01, 0x00];
+pub const COMPONENT_VERSION_ONLY: [u8; 2] = [0x0d, 0x00];
 
 /// Component Model layer identifier - distinguishes components from modules
 pub const COMPONENT_LAYER: [u8; 2] = [0x01, 0x00];

@@ -110,7 +110,8 @@ pub fn run(module_path: &std::path::Path, output_path: &std::path::Path) -> Resu
     // of scope — fail loud rather than guess at component-internal globals.
     if !is_core_module(&wasm) {
         return Err(Error::runtime_error(
-            "WITNESS_MODULE is not a core module; witness-harness-v1 expects a meld-fused core",
+            "WITNESS_MODULE is not a core module; if it is a component, fuse it with meld first \
+             (`meld fuse --exports world in.wasm -o out.wasm`)",
         ));
     }
 

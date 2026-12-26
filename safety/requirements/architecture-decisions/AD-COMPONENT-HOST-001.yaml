@@ -26,3 +26,4 @@ artifacts:
     relates-to: 'RFC #46 (docs/architecture/rfc46-toolchain-architecture.md — scoped, not contradicted); SM-ASYNC-002 (async component surface stays removed); SM-PERF-001 (kilnd = QM reference runtime); AD-COMP-001.'
     implementation: 'Direct half: REQ_COMPONENT_HOST / #344 (--invoke flag + canon.lift in kiln-component/src/canonical_executor.rs). Meld half: existing (Meld lowers; kiln runs cores).'
     upstream-ref: https://github.com/pulseengine/kiln/issues/344
+    current-state: "From v0.10.0 on only the meld-fuse path runs. kiln refuses every unfused component, whatever the options say, and kilnd does not depend on kiln-component any more (SR-139). The decision for both paths stays: not yet, not never. Before direct hosting returns, it must give the same results as the fused path, start no part it cannot resolve and leave none out."

@@ -14,6 +14,8 @@ pub mod engine;
 pub mod extensions;
 pub mod frame;
 pub mod simd_ops;
+#[cfg(all(test, feature = "std"))]
+mod stack_height_tests;
 
 pub mod tail_call;
 

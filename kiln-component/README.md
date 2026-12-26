@@ -2,32 +2,22 @@
 
 WebAssembly Component Model support for Kiln.
 
-## Current Status
+**Not for use yet.** The `kiln` program does not use this library: it runs core
+modules, and components that [meld](https://github.com/pulseengine/meld) fused
+into one. Do not run components with this library directly. It does not handle
+every valid component correctly, and it can leave out a part of a component
+without an error.
 
-**Early Development** - Basic component execution works:
-
-- Component binary parsing
-- Core module extraction from components
-- Component instantiation
-- WASI Preview 2 interface resolution
-
-### In Progress
-
-- Full component linking
-- Cross-component calls
-- Resource management
-
-## Usage
-
-Components are executed through `kilnd`:
+To run a component:
 
 ```bash
-kilnd my_component.wasm --component
+meld fuse --exports world my_component.wasm -o fused.wasm
+kiln fused.wasm
 ```
 
 ## Component Model Support
 
-Parses and executes WebAssembly components following the Component Model specification. Currently supports:
+What the library contains so far:
 
 - Component sections (types, imports, exports, modules)
 - Alias resolution
@@ -36,7 +26,7 @@ Parses and executes WebAssembly components following the Component Model specifi
 
 ## WASI Preview 2
 
-Integrated support for WASI Preview 2 interfaces:
+Interfaces it knows:
 
 - `wasi:cli/stdout` - Standard output
 - `wasi:cli/stderr` - Standard error

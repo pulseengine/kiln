@@ -14,6 +14,10 @@
 //! This crate provides an implementation of the WebAssembly Component Model,
 //! enabling composition and interoperability between WebAssembly modules
 //! with shared-nothing linking.
+//!
+//! Not for use yet: the `kiln` program does not use this crate, and it does
+//! not handle every valid component correctly. Fuse a component with meld and
+//! run the result with `kiln` instead.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "kani", feature(kani))]

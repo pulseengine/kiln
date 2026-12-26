@@ -33,6 +33,15 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 # the audited dependency set — and hand-rolling a JSON parser for input a
 # runtime acts on is exactly where silent misreads live (SR-60).
 serde_json = { version = "1.0", optional = true }
+# The type check at load (src/validate.rs)
+wasmparser = { version = "0.263.0", optional = true, default-features = false, features = [
+    "std",
+    "validate",
+    "features",
+    "component-model",
+    "simd",
+    "hash-collections",
+] }
 
 [dev-dependencies]
 criterion = "0.8"
@@ -44,7 +53,7 @@ wat = "1.244.0"
 [features]
 default = []
 # Binary choice: std OR no_std (no alloc middle ground)
-std = ["kiln-format/std", "kiln-foundation/std", "kiln-foundation/kiln-allocator", "dep:rivet-yaml", "dep:serde", "dep:serde_json"]
+std = ["kiln-format/std", "kiln-foundation/std", "kiln-foundation/kiln-allocator", "dep:rivet-yaml", "dep:serde", "dep:serde_json", "dep:wasmparser"]
 # For compatibility with verification script
 # This is a no-op since the crate is no_std by default
 no_std = []

@@ -32,11 +32,13 @@ thread_local! {
 use kiln_error::Result;
 use kiln_foundation::{
     traits::BoundedCapacity,
+    types::{BlockType, FuncType as KilnFuncType, Instruction},
     values::{FloatBits32, FloatBits64, V128, Value},
 };
 
 use super::coop_threads::{Continuation, CoopScheduler, ThreadOp};
 use crate::{
+    bounded_runtime_infra::RuntimeProvider,
     host_import_map::{HostImportMap, ImportMemory, ImportRealloc, RefusedMemory},
     module_instance::ModuleInstance,
 };
@@ -447,9 +449,9 @@ fn lower_host_results(
 ///   the call takes none (any access fails), `unknown` means meld could not
 ///   say (any access fails).
 /// - Otherwise a host import runs against memory 0, which is right only when
-///   the instance has one memory. A `$N`-suffixed import in a multi-memory
-///   module belongs to one component's memory and the suffix is a component
-///   index, not a memory index, so the call is refused rather than guessed.
+///   the instance has one memory. With several memories nothing says whose the
+///   call means, so any access fails. A `$N` suffix is a component index, not a
+///   memory index; such a call is refused outright.
 fn select_host_call_owner(
     instance: &ModuleInstance,
     import_map: Option<&HostImportMap>,
@@ -497,6 +499,12 @@ fn select_host_call_owner(
         return Err(kiln_error::Error::runtime_error(
             RefusedMemory::OWNER_UNDETERMINED_REASON,
         ));
+    }
+    if instance.memory_count()? > 1 {
+        return Ok(HostCallOwner {
+            memory: HostMemory::Refused(RefusedMemory::NO_MAP),
+            realloc: HostRealloc::Refused(RefusedMemory::NO_MAP.reason()),
+        });
     }
     Ok(HostCallOwner {
         memory: instance.memory(0).map_or(HostMemory::Absent, HostMemory::Instance),
@@ -578,6 +586,113 @@ const MAX_CONCURRENT_INSTANCES: usize = 512;
 /// create nested trampolines (bounded by import chain depth).
 const MAX_CALL_DEPTH: usize = 10000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Block,
+    Loop,
+    TryTable,
+}
+
+/// A block the interpreter is in.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    kind: BlockKind,
+    /// Index of the instruction that opened it
+    start: usize,
+    /// How many values lie on the stack below the block's parameters
+    height: usize,
+    params: usize,
+    results: usize,
+}
+
+impl Block {
+    /// `stack_len` counts the block's parameters, but not the condition of an `if`.
+    fn enter(
+        kind: BlockKind,
+        block_type: BlockType,
+        start: usize,
+        stack_len: usize,
+        types: &[KilnFuncType],
+    ) -> Result<Self> {
+        let (params, results) = match block_type {
+            BlockType::Value(None) => (0, 0),
+            BlockType::Value(Some(_)) => (0, 1),
+            BlockType::FuncType(index) => {
+                let block_type = types.get(index as usize).ok_or_else(|| {
+                    kiln_error::Error::runtime_execution_error("Block type index out of bounds")
+                })?;
+                (block_type.params.len(), block_type.results.len())
+            },
+        };
+        let height = stack_len.checked_sub(params).ok_or_else(wrong_stack_height)?;
+        Ok(Self {
+            kind,
+            start,
+            height,
+            params,
+            results,
+        })
+    }
+}
+
+/// The stack does not hold what the type check worked out for this place.
+fn wrong_stack_height() -> kiln_error::Error {
+    kiln_error::Error::runtime_execution_error("Operand stack height differs from the type check")
+}
+
+/// Branches to `label`, and returns the index of the instruction to go on with,
+/// which is `instructions.len()` when the branch leaves the function.
+///
+/// The only place that decides how many values a branch keeps and what it
+/// clears, for every kind of branch and for a caught exception. `from` is the
+/// instruction after the branch, `results` the number the function returns.
+fn branch(
+    label: usize,
+    from: usize,
+    instructions: &[Instruction<RuntimeProvider>],
+    results: usize,
+    operand_stack: &mut Vec<Value>,
+    block_stack: &mut Vec<Block>,
+) -> Result<usize> {
+    let target = block_stack.len().checked_sub(label + 1).map(|index| block_stack[index]);
+    let (height, keep) = match target {
+        None => (0, results),
+        Some(block) if block.kind == BlockKind::Loop => (block.height, block.params),
+        Some(block) => (block.height, block.results),
+    };
+    let kept = operand_stack
+        .len()
+        .checked_sub(keep)
+        .filter(|kept| *kept >= height)
+        .ok_or_else(wrong_stack_height)?;
+    operand_stack.drain(height..kept);
+
+    let Some(block) = target else {
+        return Ok(instructions.len());
+    };
+    // The target itself stays: a loop goes on, and any other block is closed by its `end`
+    block_stack.truncate(block_stack.len() - label);
+    if block.kind == BlockKind::Loop {
+        return Ok(block.start + 1);
+    }
+    let mut depth = label;
+    for (index, instruction) in instructions.iter().enumerate().skip(from) {
+        match instruction {
+            Instruction::Block { .. }
+            | Instruction::Loop { .. }
+            | Instruction::If { .. }
+            | Instruction::Try { .. }
+            | Instruction::TryTable { .. } => depth += 1,
+            Instruction::End if depth == 0 => return Ok(index),
+            Instruction::End => depth -= 1,
+            _ => {},
+        }
+    }
+    Err(kiln_error::Error::runtime_execution_error(
+        "Block has no end",
+    ))
+}
+
 /// Saved execution state for a suspended function during a Call.
 /// When a Call instruction is encountered, the caller's state is saved here
 /// and returned to the trampoline. When the callee completes, the trampoline
@@ -594,8 +709,8 @@ struct SuspendedFrame {
     locals: Vec<Value>,
     /// Operand stack (moved, callee results will be pushed here before resume)
     operand_stack: Vec<Value>,
-    /// Block stack: (block_type, start_pc, block_type_idx, entry_stack_height)
-    block_stack: Vec<(&'static str, usize, u32, usize)>,
+    /// The blocks execution is in, innermost last
+    block_stack: Vec<Block>,
     /// Block depth counter
     block_depth: i32,
     /// Instruction count for profiling
@@ -674,6 +789,9 @@ pub struct LoweredFunction {
     pub realloc_idx: Option<u32>,
 }
 
+/// Host bytes that may be kept for caught exceptions when no limit is set.
+const DEFAULT_EXCEPTION_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// Simple stackless WebAssembly execution engine
 pub struct StacklessEngine {
     /// Currently loaded instances indexed by numeric ID
@@ -719,6 +837,10 @@ pub struct StacklessEngine {
     /// Exception storage: (tag_idx, tag_identity, payload)
     /// tag_identity is Some((module, name)) for imported tags, None for local tags
     exception_storage: Vec<(u32, Option<(String, String)>, Vec<Value>)>,
+    /// Host bytes that `exception_storage` holds
+    exception_bytes: usize,
+    /// Most host bytes that `exception_storage` may hold
+    exception_byte_limit: u64,
     /// Lowered function registry: (instance_id, func_idx) -> LoweredFunction
     /// Used for canon.lower synthesized functions that dispatch to canonical executor
     lowered_functions: HashMap<(usize, usize), LoweredFunction>,
@@ -867,36 +989,31 @@ fn pop_memory_address(
     }
 }
 
-/// Pop a memory address from the operand stack for atomic operations.
-/// Accepts both I32 (memory32) and I64 (memory64) addresses.
-/// Returns the effective address as u32 using wrapping_add for offset (matching atomic semantics).
+/// Address plus offset of an atomic instruction. `address` is an i32 for a
+/// 32-bit memory and an i64 for a 64-bit one; the sum must not leave the 4 GiB
+/// a memory can have. The caller's access checks it against the real size.
 #[inline]
-fn pop_atomic_address(
-    operand_stack: &mut Vec<Value>,
-    memarg_offset: u64,
-) -> kiln_error::Result<u32> {
-    match operand_stack.pop() {
-        Some(Value::I32(addr)) => {
-            let effective = (addr as u32 as u64).wrapping_add(memarg_offset);
-            if effective > u64::from(u32::MAX) {
-                return Err(kiln_error::Error::runtime_trap(
-                    "out of bounds memory access",
-                ));
-            }
-            Ok(effective as u32)
-        },
-        Some(Value::I64(addr)) => {
-            let effective = (addr as u64).wrapping_add(memarg_offset);
-            if effective > u64::from(u32::MAX) {
-                return Err(kiln_error::Error::runtime_trap(
-                    "out of bounds memory access",
-                ));
-            }
-            Ok(effective as u32)
-        },
+fn atomic_address(address: Value, offset: u64) -> kiln_error::Result<u32> {
+    match address {
+        Value::I32(address) => Ok(calculate_effective_address(address, offset, 1)? as u32),
+        Value::I64(address) => calculate_effective_address_64(address, offset, 1),
         _ => Err(kiln_error::Error::runtime_trap(
-            "out of bounds memory access",
+            "atomic instruction without an address",
         )),
+    }
+}
+
+/// Result of memory.atomic.wait on a value that is or is not the `expected`
+/// one. Only one thread runs at a time, so nobody can wake this one: a wait
+/// with a time limit has timed out, and one without would never end.
+fn atomic_wait(shared: bool, expected: bool, timeout: i64) -> kiln_error::Result<i32> {
+    match (shared, expected) {
+        (false, _) => Err(kiln_error::Error::runtime_trap("expected shared memory")),
+        (true, false) => Ok(1),
+        (true, true) if timeout < 0 => Err(kiln_error::Error::runtime_trap(
+            "atomic wait would never end",
+        )),
+        (true, true) => Ok(2),
     }
 }
 
@@ -1039,6 +1156,8 @@ impl StacklessEngine {
             debugger: None,
             active_exception: None,
             exception_storage: Vec::new(),
+            exception_bytes: 0,
+            exception_byte_limit: DEFAULT_EXCEPTION_BYTE_LIMIT,
             lowered_functions: HashMap::new(),
             instance_registry: HashMap::new(),
             call_stack: Vec::with_capacity(256),
@@ -1933,21 +2052,19 @@ impl StacklessEngine {
     /// the frame will execute the handler code.
     ///
     /// Returns true if a handler was found and applied, false otherwise.
-    fn find_and_apply_exception_handler(&mut self, frame: &mut SuspendedFrame) -> bool {
-        use kiln_foundation::types::Instruction;
-
+    fn find_and_apply_exception_handler(&mut self, frame: &mut SuspendedFrame) -> Result<bool> {
         // Get the active exception (including tag identity for imported tags)
         let (ex_tag_idx, ex_identity, ex_payload) = match &self.active_exception {
             Some((_inst_id, tag_idx, identity, payload)) => {
                 (*tag_idx, identity.clone(), payload.clone())
             },
-            None => return false,
+            None => return Ok(false),
         };
 
         // Look up the module and instructions for this frame
         let instance = match self.instances.get(&frame.instance_id) {
             Some(inst) => inst.clone(),
-            None => return false,
+            None => return Ok(false),
         };
 
         // Check if function is aliased - get the correct module
@@ -1956,7 +2073,7 @@ impl StacklessEngine {
         {
             match self.instances.get(&original_instance_id) {
                 Some(inst) => inst.module().clone(),
-                None => return false,
+                None => return Ok(false),
             }
         } else {
             instance.module().clone()
@@ -1965,9 +2082,15 @@ impl StacklessEngine {
         // Get function and instructions
         let func = match actual_module.functions.get(frame.func_idx) {
             Some(f) => f,
-            None => return false,
+            None => return Ok(false),
         };
         let instructions = &func.body.instructions;
+        let results = actual_module
+            .types
+            .get(func.type_idx as usize)
+            .ok_or_else(|| kiln_error::Error::runtime_error("Function type index out of bounds"))?
+            .results
+            .len();
 
         // Search for try_table handler in frame's block_stack
         let mut found_handler = false;
@@ -1976,9 +2099,9 @@ impl StacklessEngine {
         let mut handler_is_catch_all = false;
         let mut try_block_idx = 0usize;
 
-        for (idx, (block_type, try_pc, _, _)) in frame.block_stack.iter().enumerate().rev() {
-            if *block_type == "try_table" {
-                if let Some(try_instr) = instructions.get(*try_pc) {
+        for (idx, block) in frame.block_stack.iter().enumerate().rev() {
+            if block.kind == BlockKind::TryTable {
+                if let Some(try_instr) = instructions.get(block.start) {
                     if let Instruction::TryTable { handlers, .. } = try_instr {
                         for i in 0..handlers.len() {
                             if let Ok(handler) = handlers.get(i) {
@@ -2046,119 +2169,38 @@ impl StacklessEngine {
         }
 
         if !found_handler {
-            return false;
+            return Ok(false);
         }
 
         // Clear active exception - it's being handled
         let payload = ex_payload;
         self.active_exception = None;
 
-        // Save original block count for depth calculation
-        let original_block_count = frame.block_stack.len();
-
-        // Pop blocks down to the try_table (but keep the try_table)
-        while frame.block_stack.len() > try_block_idx + 1 {
-            frame.block_stack.pop();
-            frame.block_depth -= 1;
-        }
-
-        // Calculate target block index
-        // handler_label is relative to try_table's PARENT
-        let target_block_idx = if handler_label as usize + 1 <= try_block_idx {
-            try_block_idx - 1 - handler_label as usize
-        } else {
-            // Branch out of function - push payload and set pc past end
-            if !handler_is_catch_all {
-                for val in payload.iter() {
-                    frame.operand_stack.push(val.clone());
-                }
-            }
-            if handler_is_ref {
-                let exn_idx = self.exception_storage.len() as u32;
-                self.exception_storage.push((ex_tag_idx, ex_identity.clone(), payload));
-                frame.operand_stack.push(Value::ExnRef(Some(exn_idx)));
-            }
-            // Set pc past end of instructions so the resumed function returns immediately
-            frame.pc = instructions.len();
-            return true;
-        };
-
-        // Get entry stack height from target block
-        let (_, _, _, entry_stack_height) = frame.block_stack[target_block_idx];
-
-        // Pop blocks down to (but not including) target block
-        while frame.block_stack.len() > target_block_idx + 1 {
-            frame.block_stack.pop();
-            frame.block_depth -= 1;
-        }
-
-        // Truncate operand stack to target height
-        while frame.operand_stack.len() > entry_stack_height {
-            frame.operand_stack.pop();
-        }
-
-        // Push payload values for catch/catch_ref (NOT for catch_all/catch_all_ref)
-        // Per WebAssembly spec: catch/catch_ref push the exception's payload values,
-        // while catch_all/catch_all_ref do not push payload values.
+        // catch and catch_ref take the exception's values along, catch_all does not
         if !handler_is_catch_all {
-            for val in payload.iter() {
-                frame.operand_stack.push(val.clone());
-            }
+            frame.operand_stack.extend(payload.iter().cloned());
         }
         if handler_is_ref {
-            let exn_idx = self.exception_storage.len() as u32;
-            self.exception_storage.push((ex_tag_idx, ex_identity, payload));
+            let exn_idx = self.keep_exception(ex_tag_idx, ex_identity, payload)?;
             frame.operand_stack.push(Value::ExnRef(Some(exn_idx)));
         }
 
-        // Find End of target block to set resume pc
-        let ends_to_skip = original_block_count - 1 - target_block_idx;
-        let mut depth = ends_to_skip as i32;
-        let mut new_pc = frame.pc; // frame.pc points to instruction after the Call
-        #[cfg(feature = "tracing")]
-        trace!(
-            ends_to_skip = ends_to_skip,
-            depth = depth,
-            starting_pc = new_pc,
-            instructions_len = instructions.len(),
-            original_block_count = original_block_count,
-            target_block_idx = target_block_idx,
-            try_block_idx = try_block_idx,
-            handler_label = handler_label,
-            handler_is_ref = handler_is_ref,
-            stack_len = frame.operand_stack.len(),
-            block_stack_len = frame.block_stack.len(),
-            block_depth = frame.block_depth,
-            "exception handler resume scan"
-        );
-        while new_pc < instructions.len() && depth >= 0 {
-            #[cfg(feature = "tracing")]
-            trace!(pc = new_pc, depth = depth, instr = ?core::mem::discriminant(&instructions[new_pc]), "exception handler scan");
-            match &instructions[new_pc] {
-                Instruction::Block { .. }
-                | Instruction::Loop { .. }
-                | Instruction::If { .. }
-                | Instruction::TryTable { .. }
-                | Instruction::Try { .. } => {
-                    depth += 1;
-                },
-                Instruction::End => {
-                    if depth == 0 {
-                        #[cfg(feature = "tracing")]
-                        trace!(pc = new_pc, "exception handler found target End");
-                        break;
-                    }
-                    depth -= 1;
-                },
-                _ => {},
-            }
-            new_pc += 1;
-        }
-        frame.pc = new_pc;
+        // The label counts from outside the try_table; frame.pc is already the
+        // instruction after the call
+        let label = frame.block_stack.len() - try_block_idx + handler_label as usize;
+        frame.pc = branch(
+            label,
+            frame.pc,
+            instructions,
+            results,
+            &mut frame.operand_stack,
+            &mut frame.block_stack,
+        )?;
+        frame.block_depth = frame.block_stack.len() as i32;
         #[cfg(feature = "tracing")]
         trace!(pc = frame.pc, "exception handler resume pc");
 
-        true
+        Ok(true)
     }
 
     /// Set the host function registry for imported function calls
@@ -2574,7 +2616,7 @@ impl StacklessEngine {
                         self.call_frames_count = self.call_frames_count.saturating_sub(1);
                         let mut found_handler = false;
                         while let Some(mut frame) = pending_frames.pop() {
-                            if self.find_and_apply_exception_handler(&mut frame) {
+                            if self.find_and_apply_exception_handler(&mut frame)? {
                                 // Handler found - resume this frame
                                 current_instance_id = frame.instance_id;
                                 current_func_idx = frame.func_idx;
@@ -2843,8 +2885,6 @@ impl StacklessEngine {
 
         // Execute the function's bytecode instructions
         {
-            use kiln_foundation::types::Instruction;
-
             // Get the parsed instructions
             #[cfg(feature = "tracing")]
 
@@ -2896,7 +2936,7 @@ impl StacklessEngine {
             let mut instruction_count: usize;
             let mut block_depth: i32;
             let mut pc: usize;
-            let mut block_stack: Vec<(&'static str, usize, u32, usize)>;
+            let mut block_stack: Vec<Block>;
 
             if let Some(frame) = resume {
                 // Resume from suspended state - use saved values directly (moved, not cloned)
@@ -2961,42 +3001,74 @@ impl StacklessEngine {
 
                 // Initialize remaining locals to zero
                 for i in 0..func.locals.len() {
-                    if let Ok(local_decl) = func.locals.get(i) {
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "LocalEntry[{}]: type={:?}, count={}",
-                            i, local_decl.value_type, local_decl.count
-                        );
-                        let zero_value = match local_decl.value_type {
-                            kiln_foundation::ValueType::I32 => Value::I32(0),
-                            kiln_foundation::ValueType::I64 => Value::I64(0),
-                            kiln_foundation::ValueType::F32 => Value::F32(FloatBits32(0)),
-                            kiln_foundation::ValueType::F64 => Value::F64(FloatBits64(0)),
-                            kiln_foundation::ValueType::V128 => {
-                                Value::V128(V128 { bytes: [0u8; 16] })
-                            },
-                            kiln_foundation::ValueType::FuncRef => Value::FuncRef(None),
-                            kiln_foundation::ValueType::NullFuncRef => Value::FuncRef(None),
-                            kiln_foundation::ValueType::TypedFuncRef(_, _) => Value::FuncRef(None),
-                            kiln_foundation::ValueType::ExternRef => Value::ExternRef(None),
-                            kiln_foundation::ValueType::ExnRef => Value::ExnRef(None),
-                            kiln_foundation::ValueType::AnyRef => Value::ExternRef(None),
-                            kiln_foundation::ValueType::EqRef => Value::I31Ref(None),
-                            kiln_foundation::ValueType::I31Ref => Value::I31Ref(None),
-                            kiln_foundation::ValueType::StructRef(_) => Value::StructRef(None),
-                            kiln_foundation::ValueType::ArrayRef(_) => Value::ArrayRef(None),
-                            _ => Value::I32(0),
-                        };
-                        for _ in 0..local_decl.count {
-                            locals.push(zero_value.clone());
-                        }
-                        #[cfg(feature = "tracing")]
-                        trace!("After LocalEntry[{}]: locals.len()={}", i, locals.len());
+                    let local_decl = func.locals.get(i)?;
+                    #[cfg(feature = "tracing")]
+                    trace!(
+                        "LocalEntry[{}]: type={:?}, count={}",
+                        i, local_decl.value_type, local_decl.count
+                    );
+                    let zero_value = match local_decl.value_type {
+                        kiln_foundation::ValueType::I32 => Value::I32(0),
+                        kiln_foundation::ValueType::I64 => Value::I64(0),
+                        kiln_foundation::ValueType::F32 => Value::F32(FloatBits32(0)),
+                        kiln_foundation::ValueType::F64 => Value::F64(FloatBits64(0)),
+                        kiln_foundation::ValueType::V128 => Value::V128(V128 { bytes: [0u8; 16] }),
+                        kiln_foundation::ValueType::FuncRef => Value::FuncRef(None),
+                        kiln_foundation::ValueType::NullFuncRef => Value::FuncRef(None),
+                        kiln_foundation::ValueType::TypedFuncRef(_, _) => Value::FuncRef(None),
+                        kiln_foundation::ValueType::ExternRef => Value::ExternRef(None),
+                        kiln_foundation::ValueType::ExnRef => Value::ExnRef(None),
+                        kiln_foundation::ValueType::AnyRef => Value::ExternRef(None),
+                        kiln_foundation::ValueType::EqRef => Value::I31Ref(None),
+                        kiln_foundation::ValueType::I31Ref => Value::I31Ref(None),
+                        kiln_foundation::ValueType::StructRef(_) => Value::StructRef(None),
+                        kiln_foundation::ValueType::ArrayRef(_) => Value::ArrayRef(None),
+                        _ => {
+                            return Err(kiln_error::Error::runtime_execution_error(
+                                "Local variable has a type without an initial value",
+                            ));
+                        },
+                    };
+                    for _ in 0..local_decl.count {
+                        locals.push(zero_value.clone());
                     }
+                    #[cfg(feature = "tracing")]
+                    trace!("After LocalEntry[{}]: locals.len()={}", i, locals.len());
                 }
                 #[cfg(feature = "tracing")]
                 trace!("Initialized {} locals total", locals.len());
             } // end of fresh-call initialization
+
+            macro_rules! enter {
+                ($kind:expr, $block_type:expr) => {
+                    block_stack.push(Block::enter(
+                        $kind,
+                        $block_type,
+                        pc,
+                        operand_stack.len(),
+                        &module.types,
+                    )?);
+                    block_depth += 1;
+                };
+            }
+            // Goes on at the label, or leaves the function
+            macro_rules! branch {
+                ($label:expr) => {
+                    let next = branch(
+                        $label as usize,
+                        pc + 1,
+                        instructions,
+                        func_type.results.len(),
+                        &mut operand_stack,
+                        &mut block_stack,
+                    )?;
+                    block_depth = block_stack.len() as i32;
+                    if next == instructions.len() {
+                        break;
+                    }
+                    pc = next - 1; // The end of the iteration adds 1
+                };
+            }
 
             while pc < instructions.len() {
                 // Fuel metering (REQ_FUNC_003 bounded execution): charge one unit
@@ -3016,6 +3088,11 @@ impl StacklessEngine {
                 let instruction = instructions.get(pc).ok_or_else(|| {
                     kiln_error::Error::runtime_error("Instruction index out of bounds")
                 })?;
+
+                #[cfg(all(test, feature = "std"))]
+                super::stack_height_tests::SEEN.with_borrow_mut(|seen| {
+                    seen.push((caller_func_idx, pc, operand_stack.len()));
+                });
 
                 instruction_count += 1;
                 #[cfg(feature = "tracing")]
@@ -7230,25 +7307,10 @@ impl StacklessEngine {
                             operand_stack.push(Value::F32(FloatBits32(a as u32)));
                         }
                     },
-                    Instruction::If { block_type_idx } => {
-                        block_depth += 1;
-                        // Record stack height as what it will be AFTER condition is consumed
-                        // The condition is still on stack, so entry height = len() - 1
-                        block_stack.push((
-                            "if",
-                            pc,
-                            block_type_idx,
-                            operand_stack.len().saturating_sub(1),
-                        ));
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "If: block_type_idx={}, depth now {}, stack_height={}",
-                            block_type_idx,
-                            block_depth,
-                            operand_stack.len().saturating_sub(1)
-                        );
+                    Instruction::If { block_type } => {
                         // Pop condition
                         let condition_val = operand_stack.pop();
+                        enter!(BlockKind::Block, block_type);
                         if let Some(Value::I32(condition)) = condition_val {
                             #[cfg(feature = "tracing")]
 
@@ -7352,16 +7414,8 @@ impl StacklessEngine {
                             new_pc += 1;
                         }
                     },
-                    Instruction::Block { block_type_idx } => {
-                        block_depth += 1;
-                        block_stack.push(("block", pc, block_type_idx, operand_stack.len()));
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "Block: block_type_idx={}, depth now {}, stack_height={}",
-                            block_type_idx,
-                            block_depth,
-                            operand_stack.len()
-                        );
+                    Instruction::Block { block_type } => {
+                        enter!(BlockKind::Block, block_type);
                         // Trace block entry in func 76
                         #[cfg(feature = "tracing")]
                         if func_idx == 76 {
@@ -7382,17 +7436,8 @@ impl StacklessEngine {
                         }
                         // Just execute through the block - End will decrement depth
                     },
-                    Instruction::Loop { block_type_idx } => {
-                        block_depth += 1;
-                        block_stack.push(("loop", pc, block_type_idx, operand_stack.len()));
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "Loop: block_type_idx={}, depth now {}, start_pc={}, stack_height={}",
-                            block_type_idx,
-                            block_depth,
-                            pc,
-                            operand_stack.len()
-                        );
+                    Instruction::Loop { block_type } => {
+                        enter!(BlockKind::Loop, block_type);
                         // Trace loop entry in func 76
                         #[cfg(feature = "tracing")]
                         if func_idx == 76 {
@@ -7412,276 +7457,7 @@ impl StacklessEngine {
                     Instruction::Br(label_idx) => {
                         #[cfg(feature = "tracing")]
                         trace!("Br: label_idx={} (unconditional branch)", label_idx);
-                        // Trace Br in func 222
-                        #[cfg(feature = "tracing")]
-                        if func_idx == 222 {
-                            trace!(
-                                pc = pc,
-                                label_idx = label_idx,
-                                block_depth = block_depth,
-                                block_stack_len = block_stack.len(),
-                                "[BR-222] Branch instruction"
-                            );
-                            for (i, (btype, bpc, _, _)) in block_stack.iter().enumerate() {
-                                trace!(
-                                    index = i,
-                                    block_type = btype,
-                                    block_pc = bpc,
-                                    "[BR-222] Block stack entry"
-                                );
-                            }
-                        }
-                        // Trace Br in func 76 (extend_desugared)
-                        #[cfg(feature = "tracing")]
-                        if func_idx == 76 {
-                            trace!(
-                                pc = pc,
-                                label_idx = label_idx,
-                                block_stack_len = block_stack.len(),
-                                "[BR] func_idx=76 branch"
-                            );
-                            for (i, (btype, bpc, _, height)) in block_stack.iter().enumerate() {
-                                trace!(
-                                    index = i,
-                                    block_type = btype,
-                                    block_pc = bpc,
-                                    height = height,
-                                    "[BR] Block stack entry"
-                                );
-                            }
-                        }
-
-                        // Get the target block from the block_stack
-                        // label_idx=0 means innermost block, 1 means next outer, etc.
-                        if (label_idx as usize) < block_stack.len() {
-                            let stack_idx = block_stack.len() - 1 - (label_idx as usize);
-                            let (block_type, start_pc, block_type_idx, entry_stack_height) =
-                                block_stack[stack_idx];
-
-                            // Determine how many values to preserve based on block type
-                            // For loops: branch to beginning preserves values matching PARAMETER count
-                            // For blocks: branch to end preserves the block's RESULT values
-                            let values_to_preserve = if block_type == "loop" {
-                                // Loop branches preserve parameter count (input arity)
-                                match block_type_idx {
-                                    0x40 => 0,                             // empty type - no params
-                                    0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 0, // inline value types: 0 params
-                                    0x70 | 0x6F => 0, // funcref, externref: 0 params
-                                    _ => {
-                                        // Type index - look up actual param count from module types
-                                        if let Some(func_type) =
-                                            module.types.get(block_type_idx as usize)
-                                        {
-                                            func_type.params.len()
-                                        } else {
-                                            0
-                                        }
-                                    },
-                                }
-                            } else {
-                                match block_type_idx {
-                                    0x40 => 0,                             // empty type - no return
-                                    0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 1, // i32, i64, f32, f64, v128
-                                    0x70 | 0x6F => 1,                      // funcref, externref
-                                    _ => {
-                                        // Type index - look up actual result count from module types
-                                        if let Some(func_type) =
-                                            module.types.get(block_type_idx as usize)
-                                        {
-                                            func_type.results.len()
-                                        } else {
-                                            1 // Fallback if type not found
-                                        }
-                                    },
-                                }
-                            };
-
-                            // Save the values to preserve from top of stack
-                            let mut preserved_values = Vec::new();
-                            #[cfg(feature = "tracing")]
-                            trace!(
-                                pc = pc,
-                                block_type_idx = format_args!("0x{:02X}", block_type_idx),
-                                values_to_preserve = values_to_preserve,
-                                stack_len = operand_stack.len(),
-                                entry_height = entry_stack_height,
-                                "[BR-VALUE] Branch value handling"
-                            );
-                            for _ in 0..values_to_preserve {
-                                if let Some(v) = operand_stack.pop() {
-                                    #[cfg(feature = "tracing")]
-                                    trace!(value = ?v, "[BR-VALUE] Saving value");
-                                    preserved_values.push(v);
-                                }
-                            }
-
-                            // Clear stack down to the entry height
-                            while operand_stack.len() > entry_stack_height {
-                                let _ = operand_stack.pop();
-                            }
-                            #[cfg(feature = "tracing")]
-                            trace!(stack_len = operand_stack.len(), "[BR-VALUE] After clearing");
-
-                            if block_type == "loop" {
-                                // For Loop: jump backward to the loop start
-                                // IMPORTANT: Pop all inner blocks from the stack since we're
-                                // jumping out of them
-                                let blocks_to_pop = label_idx as usize;
-                                for _ in 0..blocks_to_pop {
-                                    if !block_stack.is_empty() {
-                                        block_stack.pop();
-                                        block_depth -= 1;
-                                    }
-                                }
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    "Br: jumping backward to loop start at pc={}, popped {} inner blocks",
-                                    start_pc, blocks_to_pop
-                                );
-                                pc = start_pc; // Will +1 at end of iteration, so we execute the Loop instruction again
-                            } else {
-                                // For Block/If: jump forward to the End
-                                // IMPORTANT: Pop all inner blocks from the stack since we're
-                                // jumping over their End instructions
-                                let blocks_to_pop = label_idx as usize;
-                                for _ in 0..blocks_to_pop {
-                                    if !block_stack.is_empty() {
-                                        let popped = block_stack.pop();
-                                        block_depth -= 1;
-                                        #[cfg(feature = "tracing")]
-                                        if func_idx == 76 {
-                                            trace!(popped = ?popped, block_depth = block_depth, "[BR-FWD] Popping inner block");
-                                        }
-                                    }
-                                }
-
-                                // Scan forward to find the target block's End
-                                // We need to skip past (label_idx + 1) End instructions at depth 0
-                                let mut target_depth = label_idx as i32 + 1;
-                                let mut new_pc = pc + 1;
-                                let mut depth = 0;
-
-                                #[cfg(feature = "tracing")]
-                                if func_idx == 76 {
-                                    trace!(
-                                        new_pc = new_pc,
-                                        target_depth = target_depth,
-                                        "[BR-FWD] Starting scan"
-                                    );
-                                }
-
-                                while new_pc < instructions.len() && target_depth > 0 {
-                                    if let Some(instr) = instructions.get(new_pc) {
-                                        match instr {
-                                            kiln_foundation::types::Instruction::Block {
-                                                ..
-                                            }
-                                            | kiln_foundation::types::Instruction::Loop {
-                                                ..
-                                            }
-                                            | kiln_foundation::types::Instruction::If { .. }
-                                            | kiln_foundation::types::Instruction::Try { .. }
-                                            | kiln_foundation::types::Instruction::TryTable {
-                                                ..
-                                            } => {
-                                                depth += 1;
-                                                #[cfg(feature = "tracing")]
-                                                if func_idx == 76 {
-                                                    trace!(
-                                                        pc = new_pc,
-                                                        depth = depth,
-                                                        "[BR-FWD] Block/Loop/If/Try"
-                                                    );
-                                                }
-                                            },
-                                            kiln_foundation::types::Instruction::End => {
-                                                #[cfg(feature = "tracing")]
-                                                if func_idx == 76 {
-                                                    trace!(
-                                                        pc = new_pc,
-                                                        depth = depth,
-                                                        target_depth = target_depth,
-                                                        "[BR-FWD] End"
-                                                    );
-                                                }
-                                                if depth == 0 {
-                                                    target_depth -= 1;
-                                                    if target_depth == 0 {
-                                                        #[cfg(feature = "tracing")]
-                                                        trace!(
-                                                            "Br: jumping forward to pc={} (end of {} block)",
-                                                            new_pc, block_type
-                                                        );
-                                                        #[cfg(feature = "tracing")]
-                                                        if func_idx == 76 {
-                                                            trace!(
-                                                                pc = new_pc,
-                                                                "[BR-FWD] Jumping to"
-                                                            );
-                                                        }
-                                                        pc = new_pc - 1;
-                                                        break;
-                                                    }
-                                                } else {
-                                                    depth -= 1;
-                                                }
-                                            },
-                                            _ => {},
-                                        }
-                                    }
-                                    new_pc += 1;
-                                }
-                            }
-
-                            // Restore preserved values back to stack (in reverse order)
-                            #[cfg(feature = "tracing")]
-                            trace!(
-                                count = preserved_values.len(),
-                                "[BR-VALUE] Restoring values"
-                            );
-                            for v in preserved_values.into_iter().rev() {
-                                #[cfg(feature = "tracing")]
-                                trace!(value = ?v, "[BR-VALUE] Restoring value");
-                                operand_stack.push(v);
-                            }
-                            #[cfg(feature = "tracing")]
-                            trace!(stack_len = operand_stack.len(), "[BR-VALUE] After restore");
-                        } else {
-                            // Branch targets the function level (return from function)
-                            // This happens when label_idx >= block_stack.len()
-                            #[cfg(feature = "tracing")]
-                            trace!(
-                                "Br: label_idx {} targeting function level (return)",
-                                label_idx
-                            );
-
-                            // Determine how many values to preserve based on function's return type
-                            let values_to_preserve =
-                                if let Some(func_type) = module.types.get(func.type_idx as usize) {
-                                    func_type.results.len()
-                                } else {
-                                    0
-                                };
-
-                            // Save the values to preserve from top of stack
-                            let mut preserved_values = Vec::new();
-                            for _ in 0..values_to_preserve {
-                                if let Some(v) = operand_stack.pop() {
-                                    preserved_values.push(v);
-                                }
-                            }
-
-                            // Clear the rest of the stack
-                            operand_stack.clear();
-
-                            // Restore preserved values (in reverse order)
-                            for v in preserved_values.into_iter().rev() {
-                                operand_stack.push(v);
-                            }
-
-                            // Return from function
-                            break;
-                        }
+                        branch!(label_idx);
                     },
                     Instruction::BrIf(label_idx) => {
                         if let Some(Value::I32(condition)) = operand_stack.pop() {
@@ -7704,165 +7480,7 @@ impl StacklessEngine {
                                 );
                             }
                             if condition != 0 {
-                                // Branch conditionally - same logic as Br
-                                if (label_idx as usize) < block_stack.len() {
-                                    let stack_idx = block_stack.len() - 1 - (label_idx as usize);
-                                    let (block_type, start_pc, block_type_idx, entry_stack_height) =
-                                        block_stack[stack_idx];
-
-                                    // Determine how many values to preserve based on block type
-                                    // For loops: preserve PARAMETER count; for blocks: preserve RESULT count
-                                    let values_to_preserve = if block_type == "loop" {
-                                        // Loop branches preserve parameter count (input arity)
-                                        match block_type_idx {
-                                            0x40 => 0,                             // empty type - no params
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 0, // inline value types: 0 params
-                                            0x70 | 0x6F => 0, // funcref, externref: 0 params
-                                            _ => {
-                                                // Type index - look up actual param count from module types
-                                                if let Some(func_type) =
-                                                    module.types.get(block_type_idx as usize)
-                                                {
-                                                    func_type.params.len()
-                                                } else {
-                                                    0
-                                                }
-                                            },
-                                        }
-                                    } else {
-                                        match block_type_idx {
-                                            0x40 => 0,                             // empty type - no return
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 1, // i32, i64, f32, f64, v128
-                                            0x70 | 0x6F => 1, // funcref, externref
-                                            _ => {
-                                                // Type index - look up actual result count
-                                                if let Some(func_type) =
-                                                    module.types.get(block_type_idx as usize)
-                                                {
-                                                    func_type.results.len()
-                                                } else {
-                                                    1
-                                                }
-                                            },
-                                        }
-                                    };
-
-                                    // Save the values to preserve from top of stack
-                                    let mut preserved_values = Vec::new();
-                                    for _ in 0..values_to_preserve {
-                                        if let Some(v) = operand_stack.pop() {
-                                            preserved_values.push(v);
-                                        }
-                                    }
-
-                                    // Clear stack down to the entry height
-                                    while operand_stack.len() > entry_stack_height {
-                                        let _ = operand_stack.pop();
-                                    }
-
-                                    if block_type == "loop" {
-                                        // For Loop: jump backward to the loop start
-                                        // IMPORTANT: Pop all inner blocks from the stack since we're
-                                        // jumping out of them
-                                        let blocks_to_pop = label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-                                        #[cfg(feature = "tracing")]
-                                        trace!(
-                                            "BrIf: jumping backward to loop start at pc={}, popped {} inner blocks",
-                                            start_pc, blocks_to_pop
-                                        );
-                                        pc = start_pc;
-                                    } else {
-                                        // For Block/If: jump forward to the End
-                                        // Pop inner blocks from stack first
-                                        let blocks_to_pop = label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-
-                                        let mut target_depth = label_idx as i32 + 1;
-                                        let mut new_pc = pc + 1;
-                                        let mut depth = 0;
-
-                                        while new_pc < instructions.len() && target_depth > 0 {
-                                            if let Some(instr) = instructions.get(new_pc) {
-                                                match instr {
-                                                    kiln_foundation::types::Instruction::Block { .. } |
-                                                    kiln_foundation::types::Instruction::Loop { .. } |
-                                                    kiln_foundation::types::Instruction::If { .. } |
-                                                    kiln_foundation::types::Instruction::Try { .. } |
-                                                    kiln_foundation::types::Instruction::TryTable { .. } => {
-                                                        depth += 1;
-                                                    }
-                                                    kiln_foundation::types::Instruction::End => {
-                                                        if depth == 0 {
-                                                            target_depth -= 1;
-                                                            if target_depth == 0 {
-                                                                #[cfg(feature = "tracing")]
-                                                                trace!("BrIf: jumping forward to pc={} (end of {} block)", new_pc, block_type);
-                                                                pc = new_pc - 1;
-                                                                break;
-                                                            }
-                                                        } else {
-                                                            depth -= 1;
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                            new_pc += 1;
-                                        }
-                                    }
-
-                                    // Restore preserved values back to stack (in reverse order)
-                                    for v in preserved_values.into_iter().rev() {
-                                        operand_stack.push(v);
-                                    }
-                                } else {
-                                    // Branch targets the function level (return from function)
-                                    // This happens when label_idx >= block_stack.len()
-                                    #[cfg(feature = "tracing")]
-                                    trace!(
-                                        "BrIf: label_idx {} targeting function level (return)",
-                                        label_idx
-                                    );
-
-                                    // Determine how many values to preserve based on function's return type
-                                    let values_to_preserve = if let Some(func_type) =
-                                        module.types.get(func.type_idx as usize)
-                                    {
-                                        func_type.results.len()
-                                    } else {
-                                        0
-                                    };
-
-                                    // Save the values to preserve from top of stack
-                                    let mut preserved_values = Vec::new();
-                                    for _ in 0..values_to_preserve {
-                                        if let Some(v) = operand_stack.pop() {
-                                            preserved_values.push(v);
-                                        }
-                                    }
-
-                                    // Clear the rest of the stack
-                                    operand_stack.clear();
-
-                                    // Restore preserved values (in reverse order)
-                                    for v in preserved_values.into_iter().rev() {
-                                        operand_stack.push(v);
-                                    }
-
-                                    // Return from function
-                                    break;
-                                }
+                                branch!(label_idx);
                             } else {
                                 #[cfg(feature = "tracing")]
 
@@ -7937,7 +7555,16 @@ impl StacklessEngine {
                                         current_size = current_size,
                                         "[MemoryGrow] Attempting to grow memory"
                                     );
-                                    match memory.grow_shared(delta as u32) {
+                                    // A 64-bit count that needs more than 32 bits exceeds
+                                    // every memory's maximum.
+                                    let grown = u32::try_from(delta)
+                                        .map_err(|_| {
+                                            kiln_error::Error::resource_limit_exceeded(
+                                                "Memory limit exceeded",
+                                            )
+                                        })
+                                        .and_then(|pages| memory.grow_shared(pages));
+                                    match grown {
                                         Ok(prev_pages) => {
                                             #[cfg(feature = "tracing")]
                                             trace!(
@@ -8366,193 +7993,7 @@ impl StacklessEngine {
                                 default_target
                             };
 
-                            // Branch to the selected target (same logic as Br)
-                            #[cfg(feature = "tracing")]
-
-                            trace!(
-                                "BrTable: label_idx={}, block_stack.len()={}",
-                                label_idx,
-                                block_stack.len()
-                            );
-                            #[cfg(feature = "tracing")]
-
-                            trace!("BrTable: block_stack contents:");
-                            for (i, (btype, bpc, _, _)) in block_stack.iter().enumerate() {
-                                #[cfg(feature = "tracing")]
-
-                                trace!("  [{}]: {} at pc={}", i, btype, bpc);
-                            }
-                            if (label_idx as usize) < block_stack.len() {
-                                let stack_idx = block_stack.len() - 1 - (label_idx as usize);
-                                let (block_type, start_pc, block_type_idx, entry_stack_height) =
-                                    block_stack[stack_idx];
-                                #[cfg(feature = "tracing")]
-
-                                trace!(
-                                    "BrTable: accessing block_stack[{}], target block is {} at pc={}",
-                                    stack_idx, block_type, start_pc
-                                );
-
-                                // Determine how many values to preserve based on block type
-                                // For loops: preserve PARAMETER count; for blocks: preserve RESULT count
-                                let values_to_preserve = if block_type == "loop" {
-                                    // Loop branches preserve parameter count (input arity)
-                                    match block_type_idx {
-                                        0x40 => 0,                             // empty type - no params
-                                        0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 0, // inline value types: 0 params
-                                        0x70 | 0x6F => 0, // funcref, externref: 0 params
-                                        _ => {
-                                            // Type index - look up actual param count from module types
-                                            if let Some(func_type) =
-                                                module.types.get(block_type_idx as usize)
-                                            {
-                                                func_type.params.len()
-                                            } else {
-                                                0
-                                            }
-                                        },
-                                    }
-                                } else {
-                                    match block_type_idx {
-                                        0x40 => 0,                             // empty type - no return
-                                        0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 1, // i32, i64, f32, f64, v128
-                                        0x70 | 0x6F => 1,                      // funcref, externref
-                                        _ => {
-                                            // Type index - look up actual result count
-                                            if let Some(func_type) =
-                                                module.types.get(block_type_idx as usize)
-                                            {
-                                                func_type.results.len()
-                                            } else {
-                                                1
-                                            }
-                                        },
-                                    }
-                                };
-
-                                // Save the values to preserve from top of stack
-                                let mut preserved_values = Vec::new();
-                                for _ in 0..values_to_preserve {
-                                    if let Some(v) = operand_stack.pop() {
-                                        preserved_values.push(v);
-                                    }
-                                }
-
-                                // Clear stack down to the entry height
-                                while operand_stack.len() > entry_stack_height {
-                                    let _ = operand_stack.pop();
-                                }
-
-                                // Pop all inner blocks from the stack since we're jumping over
-                                // their End instructions (same as Br instruction logic)
-                                let blocks_to_pop = label_idx as usize;
-                                for _ in 0..blocks_to_pop {
-                                    if !block_stack.is_empty() {
-                                        block_stack.pop();
-                                        block_depth -= 1;
-                                    }
-                                }
-
-                                if block_type == "loop" {
-                                    // For Loop: jump backward to the loop start
-                                    #[cfg(feature = "tracing")]
-
-                                    trace!(
-                                        "BrTable: jumping backward to loop start at pc={}",
-                                        start_pc
-                                    );
-                                    pc = start_pc;
-                                } else {
-                                    // For Block/If: jump forward to the End
-                                    let mut target_depth = label_idx as i32 + 1;
-                                    let mut new_pc = pc + 1;
-                                    let mut depth = 0;
-
-                                    while new_pc < instructions.len() && target_depth > 0 {
-                                        if let Some(instr) = instructions.get(new_pc) {
-                                            match instr {
-                                                kiln_foundation::types::Instruction::Block {
-                                                    ..
-                                                }
-                                                | kiln_foundation::types::Instruction::Loop {
-                                                    ..
-                                                }
-                                                | kiln_foundation::types::Instruction::If {
-                                                    ..
-                                                }
-                                                | kiln_foundation::types::Instruction::Try {
-                                                    ..
-                                                }
-                                                | kiln_foundation::types::Instruction::TryTable {
-                                                    ..
-                                                } => {
-                                                    depth += 1;
-                                                },
-                                                kiln_foundation::types::Instruction::End => {
-                                                    if depth == 0 {
-                                                        target_depth -= 1;
-                                                        if target_depth == 0 {
-                                                            #[cfg(feature = "tracing")]
-
-                                                            trace!(
-                                                                "BrTable: jumping forward to pc={} (end of {} block)",
-                                                                new_pc, block_type
-                                                            );
-                                                            pc = new_pc - 1;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        depth -= 1;
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        }
-                                        new_pc += 1;
-                                    }
-                                }
-
-                                // Restore preserved values back to stack (in reverse order)
-                                for v in preserved_values.into_iter().rev() {
-                                    operand_stack.push(v);
-                                }
-                            } else {
-                                // Branch targets the function level (return from function)
-                                // This happens when label_idx >= block_stack.len()
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    "BrTable: label_idx {} targeting function level (return)",
-                                    label_idx
-                                );
-
-                                // Determine how many values to preserve based on function's return type
-                                let values_to_preserve = if let Some(func_type) =
-                                    module.types.get(func.type_idx as usize)
-                                {
-                                    func_type.results.len()
-                                } else {
-                                    0
-                                };
-
-                                // Save the values to preserve from top of stack
-                                let mut preserved_values = Vec::new();
-                                for _ in 0..values_to_preserve {
-                                    if let Some(v) = operand_stack.pop() {
-                                        preserved_values.push(v);
-                                    }
-                                }
-
-                                // Clear the rest of the stack
-                                operand_stack.clear();
-
-                                // Restore preserved values (in reverse order)
-                                for v in preserved_values.into_iter().rev() {
-                                    operand_stack.push(v);
-                                }
-
-                                // Return from function
-                                break;
-                            }
+                            branch!(label_idx);
                         } else {
                             #[cfg(feature = "tracing")]
 
@@ -8596,68 +8037,20 @@ impl StacklessEngine {
                             #[cfg(feature = "tracing")]
 
                             trace!("  Instructions executed: {}", instruction_count);
+                            if operand_stack.len() != func_type.results.len() {
+                                return Err(wrong_stack_height());
+                            }
                             break; // Exit function
                         } else {
-                            // This ends a block/loop/if - continue execution
-                            // Per WebAssembly spec: save result values, pop stack to
-                            // entry height, push result values back.
-                            if !block_stack.is_empty() {
-                                let (block_type, start_pc, block_type_idx, entry_stack_height) =
-                                    block_stack.pop().ok_or_else(|| {
-                                        kiln_error::Error::runtime_execution_error(
-                                            "Block stack empty at block end",
-                                        )
-                                    })?;
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    "End at pc={} (closes {} from pc={}, depth now {}, entry_height={})",
-                                    pc, block_type, start_pc, block_depth, entry_stack_height
-                                );
-
-                                // Determine number of result values for this block
-                                let result_count = match block_type_idx {
-                                    0x40 => 0,                             // empty type - no results
-                                    0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 1, // i32, i64, f32, f64, v128
-                                    0x70 | 0x6F => 1,                      // funcref, externref
-                                    // GC and exception reference types (single result)
-                                    0x69 | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x73 => 1,
-                                    _ => {
-                                        // Type index - look up actual result count
-                                        if let Some(ft) = module.types.get(block_type_idx as usize)
-                                        {
-                                            ft.results.len()
-                                        } else {
-                                            0
-                                        }
-                                    },
-                                };
-
-                                // Save result values from top of stack
-                                let mut result_values = Vec::new();
-                                for _ in 0..result_count {
-                                    if let Some(v) = operand_stack.pop() {
-                                        result_values.push(v);
-                                    }
-                                }
-
-                                // Pop stack back to entry height (removes intermediate values)
-                                while operand_stack.len() > entry_stack_height {
-                                    let _ = operand_stack.pop();
-                                }
-
-                                // Push result values back (in original order)
-                                for v in result_values.into_iter().rev() {
-                                    operand_stack.push(v);
-                                }
-
-                                #[cfg(feature = "tracing")]
-                                trace!("End: stack after cleanup: len={}", operand_stack.len());
-                            } else {
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    "End at pc={} (closes block, depth now {})",
-                                    pc, block_depth
-                                );
+                            // Valid code leaves exactly the block's results here, and
+                            // a branch has cleared everything else.
+                            let block = block_stack.pop().ok_or_else(|| {
+                                kiln_error::Error::runtime_execution_error(
+                                    "Block stack empty at block end",
+                                )
+                            })?;
+                            if operand_stack.len() != block.height + block.results {
+                                return Err(wrong_stack_height());
                             }
                         }
                     },
@@ -8807,128 +8200,7 @@ impl StacklessEngine {
                             #[cfg(feature = "tracing")]
                             trace!("BrOnNull: label={}, is_null={}", br_label_idx, is_null);
                             if is_null {
-                                // Branch to label - matches Br handler structure
-                                if br_label_idx as usize >= block_stack.len() {
-                                    #[cfg(feature = "tracing")]
-                                    trace!("BrOnNull: branching out of function");
-                                    break;
-                                }
-                                let stack_idx = block_stack.len() - 1 - br_label_idx as usize;
-                                if let Some((
-                                    block_type,
-                                    start_pc,
-                                    block_type_idx,
-                                    entry_stack_height,
-                                )) = block_stack.get(stack_idx).copied()
-                                {
-                                    // Determine how many values to preserve (matching Br handler)
-                                    let values_to_preserve = if block_type == "loop" {
-                                        match block_type_idx {
-                                            0x40 => 0,
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 0,
-                                            0x70 | 0x6F => 0,
-                                            _ => {
-                                                if let Some(func_type) =
-                                                    module.types.get(block_type_idx as usize)
-                                                {
-                                                    func_type.params.len()
-                                                } else {
-                                                    0
-                                                }
-                                            },
-                                        }
-                                    } else {
-                                        match block_type_idx {
-                                            0x40 => 0,
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B => 1,
-                                            0x70 | 0x6F => 1,
-                                            0x69 | 0x6E | 0x6D | 0x6C | 0x6B | 0x6A | 0x73 => 1,
-                                            _ => {
-                                                if let Some(func_type) =
-                                                    module.types.get(block_type_idx as usize)
-                                                {
-                                                    func_type.results.len()
-                                                } else {
-                                                    1
-                                                }
-                                            },
-                                        }
-                                    };
-
-                                    // Save label type values from top of stack
-                                    let mut preserved_values = Vec::new();
-                                    for _ in 0..values_to_preserve {
-                                        if let Some(v) = operand_stack.pop() {
-                                            preserved_values.push(v);
-                                        }
-                                    }
-
-                                    // Trim stack to entry height
-                                    while operand_stack.len() > entry_stack_height {
-                                        operand_stack.pop();
-                                    }
-
-                                    if block_type == "loop" {
-                                        // Pop inner blocks for loop branch
-                                        let blocks_to_pop = br_label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-                                        // pc = start_pc, then pc += 1 at end of iteration
-                                        pc = start_pc;
-                                    } else {
-                                        // Pop inner blocks for forward branch
-                                        let blocks_to_pop = br_label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-
-                                        // Scan forward to find the target block's End
-                                        let mut target_depth = br_label_idx as i32 + 1;
-                                        let mut new_pc = pc + 1;
-                                        let mut depth: i32 = 0;
-
-                                        while new_pc < instructions.len() && target_depth > 0 {
-                                            if let Some(search_instr) = instructions.get(new_pc) {
-                                                match search_instr {
-                                                    Instruction::Block { .. }
-                                                    | Instruction::Loop { .. }
-                                                    | Instruction::If { .. }
-                                                    | Instruction::Try { .. }
-                                                    | Instruction::TryTable { .. } => {
-                                                        depth += 1;
-                                                    },
-                                                    Instruction::End => {
-                                                        if depth == 0 {
-                                                            target_depth -= 1;
-                                                            if target_depth == 0 {
-                                                                // Set pc one before End; pc += 1 lands on End
-                                                                pc = new_pc - 1;
-                                                                break;
-                                                            }
-                                                        } else {
-                                                            depth -= 1;
-                                                        }
-                                                    },
-                                                    _ => {},
-                                                }
-                                            }
-                                            new_pc += 1;
-                                        }
-                                    }
-
-                                    // Restore preserved values back to stack
-                                    for v in preserved_values.into_iter().rev() {
-                                        operand_stack.push(v);
-                                    }
-                                }
-                                // Fall through to pc += 1 (no continue)
+                                branch!(br_label_idx);
                             } else {
                                 // Not null, push reference back
                                 operand_stack.push(ref_val);
@@ -8948,117 +8220,7 @@ impl StacklessEngine {
                                 // br_on_non_null branches with the label's arity values
                                 // The ref is part of the branch values (pushed back on stack)
                                 operand_stack.push(ref_val);
-                                if br_label_idx as usize >= block_stack.len() {
-                                    #[cfg(feature = "tracing")]
-                                    trace!("BrOnNonNull: branching out of function");
-                                    break;
-                                }
-                                let stack_idx = block_stack.len() - 1 - br_label_idx as usize;
-                                if let Some((
-                                    block_type,
-                                    start_pc,
-                                    block_type_idx,
-                                    entry_stack_height,
-                                )) = block_stack.get(stack_idx).copied()
-                                {
-                                    // Determine how many values to preserve (same logic as Br)
-                                    let values_to_preserve = if block_type == "loop" {
-                                        match block_type_idx {
-                                            0x40 => 0,
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F => 0,
-                                            _ => module
-                                                .types
-                                                .get(block_type_idx as usize)
-                                                .map_or(0, |ft| ft.params.len()),
-                                        }
-                                    } else {
-                                        match block_type_idx {
-                                            0x40 => 0,
-                                            0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F => 1,
-                                            _ => module
-                                                .types
-                                                .get(block_type_idx as usize)
-                                                .map_or(1, |ft| ft.results.len()),
-                                        }
-                                    };
-                                    // Save the values to preserve from top of stack
-                                    let mut preserved = Vec::new();
-                                    for _ in 0..values_to_preserve {
-                                        if let Some(v) = operand_stack.pop() {
-                                            preserved.push(v);
-                                        }
-                                    }
-                                    while operand_stack.len() > entry_stack_height {
-                                        operand_stack.pop();
-                                    }
-                                    // Restore preserved values in correct order
-                                    for v in preserved.into_iter().rev() {
-                                        operand_stack.push(v);
-                                    }
-
-                                    if block_type == "loop" {
-                                        // Pop inner blocks for loop branch
-                                        let blocks_to_pop = br_label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-                                        // pc = start_pc, then pc += 1 at end of iteration
-                                        // -> first instruction inside the loop body
-                                        // (loop block_stack entry is NOT popped, matching Br behavior)
-                                        pc = start_pc;
-                                    } else {
-                                        // Pop inner blocks for forward branch
-                                        let blocks_to_pop = br_label_idx as usize;
-                                        for _ in 0..blocks_to_pop {
-                                            if !block_stack.is_empty() {
-                                                block_stack.pop();
-                                                block_depth -= 1;
-                                            }
-                                        }
-
-                                        // Scan forward to find the target block's End
-                                        // Skip past (label_idx + 1) End instructions at depth 0
-                                        let mut target_depth = br_label_idx as i32 + 1;
-                                        let mut new_pc = pc + 1;
-                                        let mut depth: i32 = 0;
-
-                                        while new_pc < instructions.len() && target_depth > 0 {
-                                            if let Some(search_instr) = instructions.get(new_pc) {
-                                                match search_instr {
-                                                    Instruction::Block { .. }
-                                                    | Instruction::Loop { .. }
-                                                    | Instruction::If { .. }
-                                                    | Instruction::Try { .. }
-                                                    | Instruction::TryTable { .. } => {
-                                                        depth += 1;
-                                                    },
-                                                    Instruction::End => {
-                                                        if depth == 0 {
-                                                            target_depth -= 1;
-                                                            if target_depth == 0 {
-                                                                // Set pc one before End; pc += 1 at
-                                                                // end of iteration will land on End,
-                                                                // matching the Br handler pattern.
-                                                                pc = new_pc - 1;
-                                                                break;
-                                                            }
-                                                        } else {
-                                                            depth -= 1;
-                                                        }
-                                                    },
-                                                    _ => {},
-                                                }
-                                            }
-                                            new_pc += 1;
-                                        }
-                                    }
-                                }
-                                // Fall through to pc += 1 (do NOT use continue here;
-                                // it would skip pc += 1 and for loops would re-execute
-                                // the Loop instruction, creating duplicate block_stack entries)
+                                branch!(br_label_idx);
                             }
                             // Null - consume the reference (don't push back)
                         }
@@ -9770,11 +8932,10 @@ impl StacklessEngine {
                     Instruction::MemoryAtomicNotify { memarg } => {
                         // memory.atomic.notify: [i32, i32] -> [i32]
                         // Wake up to count threads waiting on the given address
-                        if let (Some(Value::I32(count)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(count)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check alignment - notify requires 4-byte alignment
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -9787,6 +8948,13 @@ impl StacklessEngine {
                                 count = count,
                                 "[AtomicNotify] Notify operation"
                             );
+                            // An address past the end traps, though notify reads nothing.
+                            instance
+                                .memory(memarg.memory_index as u32)
+                                .and_then(|memory| memory.0.read(effective_addr, &mut [0u8; 4]))
+                                .map_err(|_| {
+                                    kiln_error::Error::runtime_trap("out of bounds memory access")
+                                })?;
                             // For single-threaded runtime, notify always returns 0 (no waiters)
                             // A full implementation would use futex-like mechanisms
                             operand_stack.push(Value::I32(0));
@@ -9796,17 +8964,12 @@ impl StacklessEngine {
                     Instruction::MemoryAtomicWait32 { memarg } => {
                         // memory.atomic.wait32: [i32, i32, i64] -> [i32]
                         // Wait for i32 value at address to change, with timeout
-                        if let (
-                            Some(Value::I64(timeout)),
-                            Some(Value::I32(expected)),
-                            Some(Value::I32(addr)),
-                        ) = (
+                        if let (Some(Value::I64(timeout)), Some(Value::I32(expected)), Some(addr)) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check alignment - wait32 requires 4-byte alignment
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -9820,8 +8983,6 @@ impl StacklessEngine {
                                 timeout = timeout,
                                 "[AtomicWait32] Wait operation"
                             );
-                            // For single-threaded runtime, return 1 (not equal) or 2 (timed out)
-                            // We'll read the current value and return immediately
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -9829,8 +8990,9 @@ impl StacklessEngine {
                                     match memory.read(effective_addr, &mut buffer) {
                                         Ok(()) => {
                                             let current = i32::from_le_bytes(buffer);
-                                            // Return 1 if value differs, 2 if would timeout (single-threaded)
-                                            let result = if current != expected { 1 } else { 2 };
+                                            let shared = memory.ty.shared;
+                                            let result =
+                                                atomic_wait(shared, current == expected, timeout)?;
                                             operand_stack.push(Value::I32(result));
                                         },
                                         Err(_) => {
@@ -9852,17 +9014,12 @@ impl StacklessEngine {
                     Instruction::MemoryAtomicWait64 { memarg } => {
                         // memory.atomic.wait64: [i32, i64, i64] -> [i32]
                         // Wait for i64 value at address to change, with timeout
-                        if let (
-                            Some(Value::I64(timeout)),
-                            Some(Value::I64(expected)),
-                            Some(Value::I32(addr)),
-                        ) = (
+                        if let (Some(Value::I64(timeout)), Some(Value::I64(expected)), Some(addr)) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check alignment - wait64 requires 8-byte alignment
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -9883,7 +9040,9 @@ impl StacklessEngine {
                                     match memory.read(effective_addr, &mut buffer) {
                                         Ok(()) => {
                                             let current = i64::from_le_bytes(buffer);
-                                            let result = if current != expected { 1 } else { 2 };
+                                            let shared = memory.ty.shared;
+                                            let result =
+                                                atomic_wait(shared, current == expected, timeout)?;
                                             operand_stack.push(Value::I32(result));
                                         },
                                         Err(_) => {
@@ -9914,9 +9073,8 @@ impl StacklessEngine {
                     // Atomic Loads
                     // ===============================================
                     Instruction::I32AtomicLoad { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check 4-byte alignment for i32
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -9955,9 +9113,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicLoad { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check 8-byte alignment for i64
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -9996,9 +9153,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicLoad8U { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // 8-bit loads have natural alignment (1 byte)
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
@@ -10032,9 +9188,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicLoad16U { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             // Check 2-byte alignment for i16
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
@@ -10073,9 +9228,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicLoad8U { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10108,9 +9262,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicLoad16U { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10148,9 +9301,8 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicLoad32U { memarg } => {
-                        if let Some(Value::I32(addr)) = operand_stack.pop() {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                        if let Some(addr) = operand_stack.pop() {
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10191,11 +9343,10 @@ impl StacklessEngine {
                     // Atomic Stores
                     // ===============================================
                     Instruction::I32AtomicStore { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10231,11 +9382,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicStore { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10271,11 +9421,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicStore8 { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10306,11 +9455,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicStore16 { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10346,11 +9494,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicStore8 { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10381,11 +9528,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicStore16 { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10421,11 +9567,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicStore32 { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10464,11 +9609,10 @@ impl StacklessEngine {
                     // Atomic RMW Add Operations
                     // ===============================================
                     Instruction::I32AtomicRmwAdd { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10520,11 +9664,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwAdd { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10574,11 +9717,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8AddU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10617,11 +9759,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16AddU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10667,11 +9808,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8AddU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10710,11 +9850,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16AddU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10760,11 +9899,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32AddU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10813,11 +9951,10 @@ impl StacklessEngine {
                     // Atomic RMW Sub Operations
                     // ===============================================
                     Instruction::I32AtomicRmwSub { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10862,11 +9999,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwSub { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -10911,11 +10047,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8SubU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -10954,11 +10089,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16SubU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11004,11 +10138,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8SubU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11047,11 +10180,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16SubU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11097,11 +10229,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32SubU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11150,11 +10281,10 @@ impl StacklessEngine {
                     // Atomic RMW And Operations
                     // ===============================================
                     Instruction::I32AtomicRmwAnd { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11199,11 +10329,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwAnd { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11248,11 +10377,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8AndU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11291,11 +10419,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16AndU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11341,11 +10468,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8AndU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11384,11 +10510,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16AndU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11434,11 +10559,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32AndU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11487,11 +10611,10 @@ impl StacklessEngine {
                     // Atomic RMW Or Operations
                     // ===============================================
                     Instruction::I32AtomicRmwOr { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11536,11 +10659,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwOr { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11585,11 +10707,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8OrU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11628,11 +10749,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16OrU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11678,11 +10798,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8OrU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11721,11 +10840,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16OrU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11771,11 +10889,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32OrU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11824,11 +10941,10 @@ impl StacklessEngine {
                     // Atomic RMW Xor Operations
                     // ===============================================
                     Instruction::I32AtomicRmwXor { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11873,11 +10989,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwXor { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -11922,11 +11037,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8XorU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -11965,11 +11079,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16XorU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12015,11 +11128,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8XorU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -12058,11 +11170,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16XorU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12108,11 +11219,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32XorU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12161,11 +11271,10 @@ impl StacklessEngine {
                     // Atomic RMW Exchange Operations
                     // ===============================================
                     Instruction::I32AtomicRmwXchg { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12208,11 +11317,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmwXchg { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12255,11 +11363,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw8XchgU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -12298,11 +11405,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I32AtomicRmw16XchgU { memarg } => {
-                        if let (Some(Value::I32(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I32(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12347,11 +11453,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw8XchgU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -12390,11 +11495,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw16XchgU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12439,11 +11543,10 @@ impl StacklessEngine {
                     },
 
                     Instruction::I64AtomicRmw32XchgU { memarg } => {
-                        if let (Some(Value::I64(value)), Some(Value::I32(addr))) =
+                        if let (Some(Value::I64(value)), Some(addr)) =
                             (operand_stack.pop(), operand_stack.pop())
                         {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12495,14 +11598,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I32(replacement)),
                             Some(Value::I32(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12562,14 +11664,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I64(replacement)),
                             Some(Value::I64(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 8 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12619,14 +11720,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I32(replacement)),
                             Some(Value::I32(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -12671,14 +11771,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I32(replacement)),
                             Some(Value::I32(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12728,14 +11827,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I64(replacement)),
                             Some(Value::I64(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             match instance.memory(memarg.memory_index as u32) {
                                 Ok(memory_wrapper) => {
                                     let memory = &memory_wrapper.0;
@@ -12780,14 +11878,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I64(replacement)),
                             Some(Value::I64(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 2 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12837,14 +11934,13 @@ impl StacklessEngine {
                         if let (
                             Some(Value::I64(replacement)),
                             Some(Value::I64(expected)),
-                            Some(Value::I32(addr)),
+                            Some(addr),
                         ) = (
                             operand_stack.pop(),
                             operand_stack.pop(),
                             operand_stack.pop(),
                         ) {
-                            let effective_addr =
-                                (addr as u32 as u64).wrapping_add(memarg.offset) as u32;
+                            let effective_addr = atomic_address(addr, memarg.offset)?;
                             if effective_addr % 4 != 0 {
                                 return Err(kiln_error::Error::runtime_trap(
                                     "unaligned atomic access",
@@ -12896,18 +11992,10 @@ impl StacklessEngine {
                     // ========================================
                     // Exception Handling Instructions
                     // ========================================
-                    Instruction::Try { block_type_idx } => {
+                    Instruction::Try { block_type } => {
                         // Try block - similar to Block but with exception handling
                         // For Phase 4, we just push a "try" frame; full handler logic comes in Phase 5
-                        block_depth += 1;
-                        block_stack.push(("try", pc, block_type_idx, operand_stack.len()));
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "Try: block_type_idx={}, depth now {}, stack_height={}",
-                            block_type_idx,
-                            block_depth,
-                            operand_stack.len()
-                        );
+                        enter!(BlockKind::Block, block_type);
                         // Continue execution - End will close this like any other block
                     },
                     Instruction::Throw(tag_idx) => {
@@ -12956,12 +12044,10 @@ impl StacklessEngine {
                         let mut handler_is_catch_all = false;
                         let mut try_block_idx = 0usize;
 
-                        for (idx, (block_type, try_pc, _, _)) in
-                            block_stack.iter().enumerate().rev()
-                        {
-                            if *block_type == "try_table" {
+                        for (idx, block) in block_stack.iter().enumerate().rev() {
+                            if block.kind == BlockKind::TryTable {
                                 // Found a try_table - check its handlers
-                                if let Some(try_instr) = instructions.get(*try_pc) {
+                                if let Some(try_instr) = instructions.get(block.start) {
                                     if let Instruction::TryTable { handlers, .. } = try_instr {
                                         // Check each handler for a match
                                         for i in 0..handlers.len() {
@@ -13024,104 +12110,23 @@ impl StacklessEngine {
                                 "[EXCEPTION] Found handler, branching"
                             );
 
-                            // Branch to handler label - need to find the End of the target block
-                            // Per wast crate encoding, handler_label is relative to try_table's PARENT:
-                            // - handler_label=0 means branch to try_table's parent (containing block)
-                            // - handler_label=N means branch N levels further out from parent
-                            // Calculate target block index BEFORE popping
-                            // target = try_block_idx - 1 (parent) - handler_label (additional levels)
-                            let target_block_idx = if handler_label as usize + 1 <= try_block_idx {
-                                try_block_idx - 1 - handler_label as usize
-                            } else {
-                                // Label targets function level - return with exception
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    "[EXCEPTION] Handler label {} exceeds block depth, returning",
-                                    handler_label
-                                );
-                                break;
-                            };
-
-                            // Get entry stack height before popping blocks
-                            let (_, _, _, entry_stack_height) = block_stack[target_block_idx];
-                            // Save original block count for depth calculation
-                            let original_block_count = block_stack.len();
-
-                            // Pop blocks from stack down to (but not including) target block
-                            // The target block will be popped when we execute its End instruction
-                            while block_stack.len() > target_block_idx + 1 {
-                                block_stack.pop();
-                                block_depth -= 1;
-                            }
-
-                            // Clear stack to entry height
-                            while operand_stack.len() > entry_stack_height {
-                                operand_stack.pop();
-                            }
-
-                            // Push exception payload values for catch/catch_ref (NOT catch_all/catch_all_ref)
                             if !handler_is_catch_all {
-                                for val in exception_payload.iter() {
-                                    operand_stack.push(val.clone());
-                                }
+                                operand_stack.extend(exception_payload.iter().cloned());
                             }
 
                             // If handler is *Ref variant, store exception and push exnref
                             if handler_is_ref {
                                 // Store exception in exception_storage for throw_ref
-                                let exn_idx = self.exception_storage.len() as u32;
-                                self.exception_storage.push((
+                                let exn_idx = self.keep_exception(
                                     tag_idx,
-                                    thrown_tag_identity.clone(),
-                                    exception_payload.clone(),
-                                ));
+                                    thrown_tag_identity,
+                                    exception_payload,
+                                )?;
                                 operand_stack.push(Value::ExnRef(Some(exn_idx)));
                             }
 
-                            #[cfg(feature = "tracing")]
-                            trace!(
-                                stack_len = operand_stack.len(),
-                                payload_pushed = exception_payload.len(),
-                                target_block_idx = target_block_idx,
-                                block_stack_len = block_stack.len(),
-                                "[EXCEPTION] Stack restored with payload"
-                            );
-
-                            // Find the End of the target block by scanning forward
-                            // We need to skip over ALL inner blocks' Ends (not just try_table's)
-                            // depth = number of blocks we're exiting from throw location to target
-                            let mut ends_to_find = 1i32; // Just looking for target block's End
-                            let mut new_pc = pc + 1;
-                            // Skip all blocks from throw location down to (but not including) target
-                            // Use original_block_count (before popping) to know how many ends to skip
-                            let mut depth = (original_block_count - 1 - target_block_idx) as i32;
-
-                            while new_pc < instructions.len() && ends_to_find > 0 {
-                                if let Some(instr) = instructions.get(new_pc) {
-                                    match instr {
-                                        Instruction::Block { .. }
-                                        | Instruction::Loop { .. }
-                                        | Instruction::If { .. }
-                                        | Instruction::Try { .. }
-                                        | Instruction::TryTable { .. } => depth += 1,
-                                        Instruction::End => {
-                                            if depth == 0 {
-                                                ends_to_find -= 1;
-                                                if ends_to_find == 0 {
-                                                    // Found the End of target block
-                                                    // Set pc to this End so it executes next
-                                                    pc = new_pc - 1;
-                                                    break;
-                                                }
-                                            } else {
-                                                depth -= 1;
-                                            }
-                                        },
-                                        _ => {},
-                                    }
-                                }
-                                new_pc += 1;
-                            }
+                            // The label counts from outside the try_table
+                            branch!(block_stack.len() - try_block_idx + handler_label as usize);
                         } else {
                             // No handler found in current function - store exception state for propagation
                             {
@@ -13191,11 +12196,9 @@ impl StacklessEngine {
                             let mut handler_is_catch_all = false;
                             let mut try_block_idx = 0usize;
 
-                            for (idx, (block_type, try_pc, _, _)) in
-                                block_stack.iter().enumerate().rev()
-                            {
-                                if *block_type == "try_table" {
-                                    if let Some(try_instr) = instructions.get(*try_pc) {
+                            for (idx, block) in block_stack.iter().enumerate().rev() {
+                                if block.kind == BlockKind::TryTable {
+                                    if let Some(try_instr) = instructions.get(block.start) {
                                         if let Instruction::TryTable { handlers, .. } = try_instr {
                                             for i in 0..handlers.len() {
                                                 if let Ok(handler) = handlers.get(i) {
@@ -13249,79 +12252,22 @@ impl StacklessEngine {
                             }
 
                             if found_handler {
-                                // Calculate target block index BEFORE popping
-                                // Per wast crate encoding, handler_label is relative to try_table's PARENT
-                                let target_block_idx =
-                                    if handler_label as usize + 1 <= try_block_idx {
-                                        try_block_idx - 1 - handler_label as usize
-                                    } else {
-                                        break; // Function return
-                                    };
-
-                                let (_, _, _, entry_stack_height) = block_stack[target_block_idx];
-                                // Save original block count for depth calculation
-                                let original_block_count = block_stack.len();
-
-                                // Pop blocks down to target
-                                while block_stack.len() > target_block_idx + 1 {
-                                    block_stack.pop();
-                                    block_depth -= 1;
-                                }
-
-                                // Clear stack to entry height
-                                while operand_stack.len() > entry_stack_height {
-                                    operand_stack.pop();
-                                }
-
-                                // Push exception payload for catch/catch_ref (NOT catch_all/catch_all_ref)
                                 if !handler_is_catch_all {
-                                    for val in exception_payload.iter() {
-                                        operand_stack.push(val.clone());
-                                    }
+                                    operand_stack.extend(exception_payload.iter().cloned());
                                 }
 
                                 // If handler is *Ref variant, store and push new exnref
                                 if handler_is_ref {
-                                    let new_exn_idx = self.exception_storage.len() as u32;
-                                    self.exception_storage.push((
+                                    let new_exn_idx = self.keep_exception(
                                         tag_idx,
-                                        thrown_tag_identity.clone(),
-                                        exception_payload.clone(),
-                                    ));
+                                        thrown_tag_identity,
+                                        exception_payload,
+                                    )?;
                                     operand_stack.push(Value::ExnRef(Some(new_exn_idx)));
                                 }
 
-                                // Find End of target block
-                                let mut ends_to_find = 1i32; // Just looking for target block's End
-                                let mut new_pc = pc + 1;
-                                // Skip all blocks from throw location down to (but not including) target
-                                let mut depth =
-                                    (original_block_count - 1 - target_block_idx) as i32;
-
-                                while new_pc < instructions.len() && ends_to_find > 0 {
-                                    if let Some(instr) = instructions.get(new_pc) {
-                                        match instr {
-                                            Instruction::Block { .. }
-                                            | Instruction::Loop { .. }
-                                            | Instruction::If { .. }
-                                            | Instruction::Try { .. }
-                                            | Instruction::TryTable { .. } => depth += 1,
-                                            Instruction::End => {
-                                                if depth == 0 {
-                                                    ends_to_find -= 1;
-                                                    if ends_to_find == 0 {
-                                                        pc = new_pc - 1;
-                                                        break;
-                                                    }
-                                                } else {
-                                                    depth -= 1;
-                                                }
-                                            },
-                                            _ => {},
-                                        }
-                                    }
-                                    new_pc += 1;
-                                }
+                                // The label counts from outside the try_table
+                                branch!(block_stack.len() - try_block_idx + handler_label as usize);
                             } else {
                                 // No handler - propagate to caller
                                 {
@@ -13342,19 +12288,11 @@ impl StacklessEngine {
                             ));
                         }
                     },
-                    Instruction::TryTable { block_type_idx, .. } => {
+                    Instruction::TryTable { block_type, .. } => {
                         // Modern try_table block with catch handlers
                         // For Phase 4, we treat it like a regular block
                         // Full handler matching comes in Phase 5
-                        block_depth += 1;
-                        block_stack.push(("try_table", pc, block_type_idx, operand_stack.len()));
-                        #[cfg(feature = "tracing")]
-                        trace!(
-                            "TryTable: block_type_idx={}, depth now {}, stack_height={}",
-                            block_type_idx,
-                            block_depth,
-                            operand_stack.len()
-                        );
+                        enter!(BlockKind::TryTable, block_type);
                     },
                     Instruction::Catch(_tag_idx) => {
                         // Legacy catch clause - skip forward to find End
@@ -14586,76 +13524,7 @@ impl StacklessEngine {
                             // Cast succeeds - push value and branch
                             // (matches Br handler structure)
                             operand_stack.push(val);
-                            if (label_idx as usize) >= block_stack.len() {
-                                break; // Branch out of function
-                            }
-                            let stack_idx = block_stack.len() - 1 - label_idx as usize;
-                            if let Some((block_type, start_pc, _bti, entry_stack_height)) =
-                                block_stack.get(stack_idx).copied()
-                            {
-                                // Keep branch target values, restore stack below
-                                let branch_val = operand_stack.pop();
-                                while operand_stack.len() > entry_stack_height {
-                                    operand_stack.pop();
-                                }
-                                if let Some(bv) = branch_val {
-                                    operand_stack.push(bv);
-                                }
-
-                                if block_type == "loop" {
-                                    let blocks_to_pop = label_idx as usize;
-                                    for _ in 0..blocks_to_pop {
-                                        if !block_stack.is_empty() {
-                                            block_stack.pop();
-                                            block_depth -= 1;
-                                        }
-                                    }
-                                    // pc = start_pc, then pc += 1 at end of iteration
-                                    pc = start_pc;
-                                } else {
-                                    let blocks_to_pop = label_idx as usize;
-                                    for _ in 0..blocks_to_pop {
-                                        if !block_stack.is_empty() {
-                                            block_stack.pop();
-                                            block_depth -= 1;
-                                        }
-                                    }
-
-                                    // Scan forward to find the target block's End
-                                    let mut target_depth = label_idx as i32 + 1;
-                                    let mut new_pc = pc + 1;
-                                    let mut depth: i32 = 0;
-
-                                    while new_pc < instructions.len() && target_depth > 0 {
-                                        if let Some(si) = instructions.get(new_pc) {
-                                            match si {
-                                                Instruction::Block { .. }
-                                                | Instruction::Loop { .. }
-                                                | Instruction::If { .. }
-                                                | Instruction::Try { .. }
-                                                | Instruction::TryTable { .. } => {
-                                                    depth += 1;
-                                                },
-                                                Instruction::End => {
-                                                    if depth == 0 {
-                                                        target_depth -= 1;
-                                                        if target_depth == 0 {
-                                                            // Set pc one before End; pc += 1 lands on End
-                                                            pc = new_pc - 1;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        depth -= 1;
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        }
-                                        new_pc += 1;
-                                    }
-                                }
-                            }
-                            // Fall through to pc += 1 (no continue)
+                            branch!(label_idx);
                         } else {
                             // Cast fails - push original value back, don't branch
                             operand_stack.push(val);
@@ -14684,76 +13553,7 @@ impl StacklessEngine {
                             // Cast fails - push value and branch
                             // (matches Br handler structure)
                             operand_stack.push(val);
-                            if (label_idx as usize) >= block_stack.len() {
-                                break; // Branch out of function
-                            }
-                            let stack_idx = block_stack.len() - 1 - label_idx as usize;
-                            if let Some((block_type, start_pc, _bti, entry_stack_height)) =
-                                block_stack.get(stack_idx).copied()
-                            {
-                                // Keep branch target values, restore stack below
-                                let branch_val = operand_stack.pop();
-                                while operand_stack.len() > entry_stack_height {
-                                    operand_stack.pop();
-                                }
-                                if let Some(bv) = branch_val {
-                                    operand_stack.push(bv);
-                                }
-
-                                if block_type == "loop" {
-                                    let blocks_to_pop = label_idx as usize;
-                                    for _ in 0..blocks_to_pop {
-                                        if !block_stack.is_empty() {
-                                            block_stack.pop();
-                                            block_depth -= 1;
-                                        }
-                                    }
-                                    // pc = start_pc, then pc += 1 at end of iteration
-                                    pc = start_pc;
-                                } else {
-                                    let blocks_to_pop = label_idx as usize;
-                                    for _ in 0..blocks_to_pop {
-                                        if !block_stack.is_empty() {
-                                            block_stack.pop();
-                                            block_depth -= 1;
-                                        }
-                                    }
-
-                                    // Scan forward to find the target block's End
-                                    let mut target_depth = label_idx as i32 + 1;
-                                    let mut new_pc = pc + 1;
-                                    let mut depth: i32 = 0;
-
-                                    while new_pc < instructions.len() && target_depth > 0 {
-                                        if let Some(si) = instructions.get(new_pc) {
-                                            match si {
-                                                Instruction::Block { .. }
-                                                | Instruction::Loop { .. }
-                                                | Instruction::If { .. }
-                                                | Instruction::Try { .. }
-                                                | Instruction::TryTable { .. } => {
-                                                    depth += 1;
-                                                },
-                                                Instruction::End => {
-                                                    if depth == 0 {
-                                                        target_depth -= 1;
-                                                        if target_depth == 0 {
-                                                            // Set pc one before End; pc += 1 lands on End
-                                                            pc = new_pc - 1;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        depth -= 1;
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        }
-                                        new_pc += 1;
-                                    }
-                                }
-                            }
-                            // Fall through to pc += 1 (no continue)
+                            branch!(label_idx);
                         } else {
                             // Cast succeeds - push value back, don't branch
                             operand_stack.push(val);
@@ -14901,20 +13701,11 @@ impl StacklessEngine {
 
             trace!("Function type expects {} results", func_type.results.len());
 
-            let mut results = Vec::new();
-            for (i, result_type) in func_type.results.iter().enumerate() {
-                if let Some(value) = operand_stack.pop() {
-                    #[cfg(feature = "tracing")]
-
-                    trace!("Result {}: {:?}", i, value);
-                    results.insert(0, value);
-                } else {
-                    #[cfg(feature = "tracing")]
-
-                    trace!("Result {}: missing, using default", i);
-                    results.insert(0, Value::I32(0));
-                }
-            }
+            let below = operand_stack
+                .len()
+                .checked_sub(func_type.results.len())
+                .ok_or_else(wrong_stack_height)?;
+            let results = operand_stack.split_off(below);
 
             #[cfg(feature = "tracing")]
             trace!("Returning {} results", results.len());
@@ -14943,6 +13734,40 @@ impl StacklessEngine {
     /// enforces bounded execution (REQ_FUNC_003).
     pub fn set_fuel(&self, fuel: u64) {
         self.fuel.store(fuel, Ordering::Relaxed);
+    }
+
+    /// The host's limit for the bytes kept for caught exceptions. It starts at
+    /// `DEFAULT_EXCEPTION_BYTE_LIMIT`.
+    pub fn set_exception_byte_limit(&mut self, limit: u64) {
+        self.exception_byte_limit = limit;
+    }
+
+    /// A module's own limit for the same bytes: it can lower the limit in force,
+    /// never raise it.
+    pub fn tighten_exception_byte_limit(&mut self, limit: u64) {
+        self.exception_byte_limit = self.exception_byte_limit.min(limit);
+    }
+
+    /// Keeps a caught exception for its reference and returns its number.
+    /// Exceptions are not freed before the engine is, so their size is limited.
+    fn keep_exception(
+        &mut self,
+        tag: u32,
+        identity: Option<(String, String)>,
+        payload: Vec<Value>,
+    ) -> Result<u32> {
+        let names = identity.as_ref().map_or(0, |(m, n)| m.capacity() + n.capacity());
+        self.exception_bytes += core::mem::size_of::<(u32, Option<(String, String)>, Vec<Value>)>()
+            + names
+            + payload.capacity() * core::mem::size_of::<Value>();
+        if self.exception_bytes as u64 > self.exception_byte_limit {
+            return Err(kiln_error::Error::memory_error(
+                "the caught exceptions the program refers to exceed the memory limit",
+            ));
+        }
+        let index = self.exception_storage.len() as u32;
+        self.exception_storage.push((tag, identity, payload));
+        Ok(index)
     }
 
     /// Get the current instruction pointer
@@ -17755,8 +16580,7 @@ fn execute_simd_mem_op(
     match opcode {
         // v128.load - load 16 bytes
         0x00 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 16)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 16)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 16];
@@ -17767,8 +16591,7 @@ fn execute_simd_mem_op(
         },
         // v128.load8x8_s - load 8 bytes, sign-extend each to i16
         0x01 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17784,8 +16607,7 @@ fn execute_simd_mem_op(
         },
         // v128.load8x8_u - load 8 bytes, zero-extend each to i16
         0x02 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17801,8 +16623,7 @@ fn execute_simd_mem_op(
         },
         // v128.load16x4_s - load 8 bytes (4×i16), sign-extend each to i32
         0x03 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17818,8 +16639,7 @@ fn execute_simd_mem_op(
         },
         // v128.load16x4_u - load 8 bytes (4×i16), zero-extend each to i32
         0x04 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17835,8 +16655,7 @@ fn execute_simd_mem_op(
         },
         // v128.load32x2_s - load 8 bytes (2×i32), sign-extend each to i64
         0x05 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17857,8 +16676,7 @@ fn execute_simd_mem_op(
         },
         // v128.load32x2_u - load 8 bytes (2×i32), zero-extend each to i64
         0x06 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17879,8 +16697,7 @@ fn execute_simd_mem_op(
         },
         // v128.load8_splat - load 1 byte, splat to all 16 lanes
         0x07 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 1)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 1)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 1];
@@ -17891,8 +16708,7 @@ fn execute_simd_mem_op(
         },
         // v128.load16_splat - load 2 bytes, splat to all 8 lanes
         0x08 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 2)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 2)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 2];
@@ -17908,8 +16724,7 @@ fn execute_simd_mem_op(
         },
         // v128.load32_splat - load 4 bytes, splat to all 4 lanes
         0x09 => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 4)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 4)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 4];
@@ -17924,8 +16739,7 @@ fn execute_simd_mem_op(
         },
         // v128.load64_splat - load 8 bytes, splat to both lanes
         0x0A => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -17940,8 +16754,7 @@ fn execute_simd_mem_op(
         // v128.store - store 16 bytes
         0x0B => {
             let v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 16)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 16)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             memory
@@ -17950,8 +16763,7 @@ fn execute_simd_mem_op(
         },
         // v128.load32_zero - load 4 bytes into low 32 bits, zero rest
         0x5C => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 4)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 4)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut result = [0u8; 16];
@@ -17962,8 +16774,7 @@ fn execute_simd_mem_op(
         },
         // v128.load64_zero - load 8 bytes into low 64 bits, zero rest
         0x5D => {
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut result = [0u8; 16];
@@ -17994,8 +16805,7 @@ fn execute_simd_mem_lane_op(
         // v128.load8_lane - load 1 byte into specified lane
         0x54 => {
             let mut v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 1)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 1)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 1];
@@ -18008,8 +16818,7 @@ fn execute_simd_mem_lane_op(
         // v128.load16_lane - load 2 bytes into specified lane
         0x55 => {
             let mut v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 2)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 2)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 2];
@@ -18024,8 +16833,7 @@ fn execute_simd_mem_lane_op(
         // v128.load32_lane - load 4 bytes into specified lane
         0x56 => {
             let mut v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 4)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 4)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 4];
@@ -18039,8 +16847,7 @@ fn execute_simd_mem_lane_op(
         // v128.load64_lane - load 8 bytes into specified lane
         0x57 => {
             let mut v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let mut buf = [0u8; 8];
@@ -18054,8 +16861,7 @@ fn execute_simd_mem_lane_op(
         // v128.store8_lane - store 1 byte from specified lane
         0x58 => {
             let v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 1)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 1)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             memory
@@ -18065,8 +16871,7 @@ fn execute_simd_mem_lane_op(
         // v128.store16_lane - store 2 bytes from specified lane
         0x59 => {
             let v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 2)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 2)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let off = lane_idx * 2;
@@ -18077,8 +16882,7 @@ fn execute_simd_mem_lane_op(
         // v128.store32_lane - store 4 bytes from specified lane
         0x5A => {
             let v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 4)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 4)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let off = lane_idx * 4;
@@ -18089,8 +16893,7 @@ fn execute_simd_mem_lane_op(
         // v128.store64_lane - store 8 bytes from specified lane
         0x5B => {
             let v = pop_v128(stack)?;
-            let addr = pop_i32_for_simd(stack)?;
-            let ea = calculate_effective_address(addr, memarg.offset, 8)? as u32;
+            let ea = pop_memory_address(stack, memarg.offset, 8)?;
             let mem = instance.memory(memarg.memory_index as u32)?;
             let memory = &mem.0;
             let off = lane_idx * 8;

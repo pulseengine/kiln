@@ -19,7 +19,7 @@ mod std_parsing {
     };
     use kiln_foundation::resource;
 
-    use crate::prelude::*;
+    use crate::{component::check_depth, prelude::*};
 
     // Helper function to convert &[u8] to String
     fn bytes_to_string_safe(bytes: &[u8]) -> Result<String> {
@@ -636,8 +636,10 @@ mod std_parsing {
     /// The section data IS the component binary (starting with `\x00asm` magic).
     /// Each component section defines one nested component.
     ///
+    /// `depth` is the number of components around the nested one.
+    ///
     /// See: <https://docs.rs/wasmparser/latest/wasmparser/enum.Payload.html>
-    pub fn parse_component_section(bytes: &[u8]) -> Result<(Vec<Component>, usize)> {
+    pub fn parse_component_section(bytes: &[u8], depth: usize) -> Result<(Vec<Component>, usize)> {
         // The section data is the complete nested component binary
         // No count prefix, no size prefix - just the raw component bytes
 
@@ -655,12 +657,8 @@ mod std_parsing {
         }
 
         // Parse the component binary using the decoder
-        match crate::component::decode_component(bytes) {
-            Ok(component) => Ok((vec![component], bytes.len())),
-            Err(_e) => Err(Error::from(kinds::ParseError(
-                "Failed to parse nested component",
-            ))),
-        }
+        let component = crate::component::decode_part(bytes, depth)?;
+        Ok((vec![component], bytes.len()))
     }
 
     /// Parse an instance section
@@ -1156,14 +1154,20 @@ mod std_parsing {
     }
 
     /// Parse a component type section
-    pub fn parse_component_type_section(bytes: &[u8]) -> Result<(Vec<ComponentType>, usize)> {
+    ///
+    /// `depth` is the number of components around the section.
+    pub fn parse_component_type_section(
+        bytes: &[u8],
+        depth: usize,
+    ) -> Result<(Vec<ComponentType>, usize)> {
         // Read a vector of component types
         let (count, mut offset) = binary::read_leb128_u32(bytes, 0)?;
         let mut types = Vec::with_capacity(count as usize);
 
         for _ in 0..count {
             // Read type definition
-            let (definition, bytes_read) = parse_component_type_definition(&bytes[offset..])?;
+            let (definition, bytes_read) =
+                parse_component_type_definition(&bytes[offset..], depth)?;
             offset += bytes_read;
 
             // Create the type
@@ -1176,7 +1180,9 @@ mod std_parsing {
     /// Parse a component type definition
     fn parse_component_type_definition(
         bytes: &[u8],
+        depth: usize,
     ) -> Result<(kiln_format::component::ComponentTypeDefinition, usize)> {
+        check_depth(depth)?;
         if bytes.is_empty() {
             return Err(Error::from(kinds::ParseError(
                 "Unexpected end of input while parsing component type definition",
@@ -1284,7 +1290,7 @@ mod std_parsing {
                             trace!(offset = offset, "instancedecl: parsing inline type");
 
                             let (_type_def, bytes_read) =
-                                parse_component_type_definition(&bytes[offset..])?;
+                                parse_component_type_definition(&bytes[offset..], depth + 1)?;
 
                             #[cfg(feature = "tracing")]
                             trace!(
@@ -1776,6 +1782,15 @@ mod std_parsing {
     ///
     /// This can be either a type index (non-negative) or a primvaltype (negative SLEB128)
     fn parse_val_type(bytes: &[u8]) -> Result<(kiln_format::component::FormatValType, usize)> {
+        parse_nested_val_type(bytes, 0)
+    }
+
+    /// Parse a value type that lies inside `depth` others
+    fn parse_nested_val_type(
+        bytes: &[u8],
+        depth: usize,
+    ) -> Result<(kiln_format::component::FormatValType, usize)> {
+        check_depth(depth)?;
         if bytes.is_empty() {
             return Err(Error::parse_error(
                 "Unexpected end of input while parsing value type",
@@ -1820,7 +1835,8 @@ mod std_parsing {
                     let name = bytes_to_string(name_bytes);
 
                     // Read field valtype
-                    let (field_type, bytes_read) = parse_val_type(&bytes[offset..])?;
+                    let (field_type, bytes_read) =
+                        parse_nested_val_type(&bytes[offset..], depth + 1)?;
                     offset += bytes_read;
 
                     fields.push((name, field_type));
@@ -1852,7 +1868,7 @@ mod std_parsing {
                     offset += 1;
 
                     let case_type = if has_type_flag == 0x01 {
-                        let (ty, bytes_read) = parse_val_type(&bytes[offset..])?;
+                        let (ty, bytes_read) = parse_nested_val_type(&bytes[offset..], depth + 1)?;
                         offset += bytes_read;
                         Some(ty)
                     } else {
@@ -1880,7 +1896,8 @@ mod std_parsing {
             },
             0x70 => {
                 // List type: 0x70 t:<valtype> => (list t)
-                let (element_type, bytes_read) = parse_val_type(&bytes[offset..])?;
+                let (element_type, bytes_read) =
+                    parse_nested_val_type(&bytes[offset..], depth + 1)?;
                 offset += bytes_read;
                 Ok((
                     kiln_format::component::FormatValType::List(Box::new(element_type)),
@@ -1904,7 +1921,8 @@ mod std_parsing {
 
                 let mut elements = Vec::with_capacity(elem_count as usize);
                 for i in 0..elem_count {
-                    let (elem_type, bytes_read) = parse_val_type(&bytes[offset..])?;
+                    let (elem_type, bytes_read) =
+                        parse_nested_val_type(&bytes[offset..], depth + 1)?;
                     #[cfg(feature = "tracing")]
                     trace!(
                         elem_index = i,
@@ -1956,7 +1974,7 @@ mod std_parsing {
             },
             0x6B => {
                 // Option type: 0x6b t:<valtype> => (option t)
-                let (inner_type, bytes_read) = parse_val_type(&bytes[offset..])?;
+                let (inner_type, bytes_read) = parse_nested_val_type(&bytes[offset..], depth + 1)?;
                 offset += bytes_read;
                 Ok((
                     kiln_format::component::FormatValType::Option(Box::new(inner_type)),
@@ -1976,7 +1994,7 @@ mod std_parsing {
                 offset += 1;
 
                 let ok_type = if has_ok_flag == 0x01 {
-                    let (ty, bytes_read) = parse_val_type(&bytes[offset..])?;
+                    let (ty, bytes_read) = parse_nested_val_type(&bytes[offset..], depth + 1)?;
                     offset += bytes_read;
                     Some(Box::new(ty))
                 } else {
@@ -1993,7 +2011,7 @@ mod std_parsing {
                 offset += 1;
 
                 let err_type = if has_err_flag == 0x01 {
-                    let (ty, bytes_read) = parse_val_type(&bytes[offset..])?;
+                    let (ty, bytes_read) = parse_nested_val_type(&bytes[offset..], depth + 1)?;
                     offset += bytes_read;
                     Some(Box::new(ty))
                 } else {
@@ -2026,7 +2044,8 @@ mod std_parsing {
             },
             0x67 => {
                 // Fixed-length list type: 0x67 t:<valtype> len:<u32> => (list t len) 🔧
-                let (element_type, bytes_read) = parse_val_type(&bytes[offset..])?;
+                let (element_type, bytes_read) =
+                    parse_nested_val_type(&bytes[offset..], depth + 1)?;
                 offset += bytes_read;
 
                 // Read the length

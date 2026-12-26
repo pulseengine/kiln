@@ -54,28 +54,6 @@ mod import_map;
 // witness MC/DC coverage harness mode (#340)
 pub mod witness_harness;
 
-// Direct Component-Model hosting: instantiate an external component and invoke
-// a named export, lifting its scalar result (#344, AD-COMPONENT-HOST-001).
-#[cfg(feature = "component-model")]
-pub mod component_host;
-
-/// Map the core results of `wasi:cli/run.run` to the guest's outcome.
-///
-/// `run` returns `result<_, _>`, which the Canonical ABI lowers to a single
-/// i32 discriminant. `0` (ok) is success; `1` (err) ends the guest with exit
-/// status 1, as wasmtime does. Anything else is not a valid `result<_, _>` and
-/// is refused rather than read as success.
-fn run_result_status(results: &[kiln_foundation::Value]) -> Result<()> {
-    use kiln_foundation::Value;
-    match results {
-        [Value::I32(0)] => Ok(()),
-        [Value::I32(1)] => Err(Error::guest_exit(1)),
-        _ => Err(Error::runtime_error(
-            "wasi:cli/run returned a value that is not a result<_, _> discriminant (0 or 1)",
-        )),
-    }
-}
-
 /// Render a core [`kiln_foundation::Value`] for user-facing result output (SR-59).
 ///
 /// `{:?}` prints floats as their raw bit pattern
@@ -162,29 +140,6 @@ fn parse_call_args(
     Ok(out)
 }
 
-/// Render a scalar [`kiln_component::canonical_abi::ComponentValue`] for user-facing `--invoke` output (#344).
-#[cfg(all(feature = "std", feature = "component-model"))]
-fn format_component_value(value: &kiln_component::canonical_abi::ComponentValue) -> String {
-    use kiln_component::canonical_abi::ComponentValue as V;
-
-    match value {
-        V::Bool(v) => v.to_string(),
-        V::S8(v) => v.to_string(),
-        V::U8(v) => v.to_string(),
-        V::S16(v) => v.to_string(),
-        V::U16(v) => v.to_string(),
-        V::S32(v) => v.to_string(),
-        V::U32(v) => v.to_string(),
-        V::S64(v) => v.to_string(),
-        V::U64(v) => v.to_string(),
-        V::F32(v) => v.to_string(),
-        V::F64(v) => v.to_string(),
-        V::Char(v) => v.to_string(),
-        V::String(v) => v.clone(),
-        other => format!("{:?}", other),
-    }
-}
-
 // Safety-critical memory limits
 #[cfg(feature = "safety-critical")]
 pub mod memory_limits;
@@ -194,10 +149,6 @@ pub mod memory_limits;
 // Module type is available through kiln prelude
 
 // WASI host function support
-// Component model support - temporarily disabled
-// #[cfg(feature = "component-model")]
-#[cfg(feature = "component-model")]
-use kiln_decoder::component::decode_component;
 // Enhanced host function registry
 #[cfg(feature = "kiln-execution")]
 use kiln_host::CallbackRegistry;
@@ -206,6 +157,17 @@ use kiln_wasi::{
     ComponentModelProvider, WasiCapabilities, WasiDispatcher, WasiHostProvider,
     set_global_wasi_args, set_global_wasi_env,
 };
+
+/// Says why the type check at load refused `binary`, if it did: `error` names
+/// no reason.
+#[cfg(feature = "kiln-execution")]
+fn report_invalid(binary: &[u8], error: &Error) {
+    if error.code == codes::VALIDATION_FAILURE {
+        if let Err(reason) = kiln_decoder::validate::check(binary) {
+            eprintln!("Error: {reason}");
+        }
+    }
+}
 
 /// The guest environment from `--wasi-env` specs, in order.
 ///
@@ -333,95 +295,8 @@ fn register_preopens(
     Ok(())
 }
 
-/// Chained host import handler for WAC-composed P3 components.
-/// Routes WASI calls to WasiDispatcher and inter-component calls
-/// to nested component engines.
-#[cfg(all(feature = "wasi", feature = "kiln-execution"))]
-struct InterComponentHandler {
-    wasi: WasiDispatcher,
-    engines: std::collections::HashMap<
-        usize,
-        std::sync::Arc<std::sync::Mutex<kiln_runtime::engine::CapabilityAwareEngine>>,
-    >,
-    /// Maps interface name → nested component index
-    routes: std::collections::HashMap<String, usize>,
-}
-
-#[cfg(all(feature = "wasi", feature = "kiln-execution"))]
-impl kiln_foundation::traits::HostImportHandler for InterComponentHandler {
-    fn resolves(&self, module: &str, function: &str) -> bool {
-        // call_import routes a known interface to its component and every
-        // other import to WASI.
-        self.routes.contains_key(module) || self.wasi.resolves(module, function)
-    }
-
-    fn call_import(
-        &mut self,
-        module: &str,
-        function: &str,
-        args: &[kiln_foundation::Value],
-        memory: Option<&dyn kiln_foundation::traits::MemoryAccessor>,
-    ) -> kiln_error::Result<Vec<kiln_foundation::Value>> {
-        // Try WASI first
-        if module.starts_with("wasi:") {
-            return self.wasi.call_import(module, function, args, memory);
-        }
-
-        // Try inter-component routing
-        if let Some(&comp_idx) = self.routes.get(module) {
-            if let Some(engine_arc) = self.engines.get(&comp_idx) {
-                if let Ok(mut engine) = engine_arc.lock() {
-                    // Find the function in the nested engine's instances
-                    use kiln_runtime::engine::{CapabilityEngine, InstanceHandle};
-                    // Try multiple name formats for the function:
-                    // 1. Plain name: "fibonacci"
-                    // 2. Interface-qualified: "compute:concurrent/tasks@1.0.0#fibonacci"
-                    // 3. Async-lift: "[async-lift]compute:concurrent/tasks@1.0.0#fibonacci"
-                    let candidates = [
-                        function.to_string(),
-                        format!("{}#{}", module, function),
-                        format!("[async-lift]{}#{}", module, function),
-                    ];
-                    for idx in 0..16u32 {
-                        let handle = InstanceHandle::from_index(idx as usize);
-                        for candidate in &candidates {
-                            if engine.has_function(handle, candidate).unwrap_or(false) {
-                                return engine.execute(handle, candidate, args);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fallback: try WASI dispatcher for any unrecognized calls
-        self.wasi.call_import(module, function, args, memory)
-    }
-
-    fn set_args_allocation(&mut self, list_ptr: u32, string_ptrs: Vec<(u32, u32)>) {
-        self.wasi.set_args_allocation(list_ptr, string_ptrs);
-    }
-
-    fn get_preopens(&self) -> Vec<(u32, String)> {
-        kiln_foundation::traits::HostImportHandler::get_preopens(&self.wasi)
-    }
-
-    fn set_preopens_allocation(&mut self, list_ptr: u32, string_ptrs: Vec<(u32, u32)>) {
-        self.wasi.set_preopens_allocation(list_ptr, string_ptrs);
-    }
-
-    fn get_environment(&self) -> Vec<(String, String)> {
-        kiln_foundation::traits::HostImportHandler::get_environment(&self.wasi)
-    }
-
-    fn set_environment_allocation(&mut self, list_ptr: u32, string_ptrs: Vec<(u32, u32)>) {
-        self.wasi.set_environment_allocation(list_ptr, string_ptrs);
-    }
-
-    fn set_read_buffer_allocation(&mut self, ptr: u32, size: u32) {
-        self.wasi.set_read_buffer_allocation(ptr, size);
-    }
-}
+/// `--memory` when it is not given: 64 MiB.
+const DEFAULT_MAX_MEMORY: usize = 64 * 1024 * 1024;
 
 /// Configuration for the runtime daemon
 #[derive(Debug, Clone)]
@@ -462,9 +337,8 @@ pub struct KilndConfig {
     /// Component interfaces to enable
     #[cfg(feature = "component-model")]
     pub component_interfaces: Vec<String>,
-    /// Named component export to invoke directly (#344). When set, the component
-    /// is instantiated and this export is invoked instead of the `wasi:cli/run`
-    /// command entry point, and its scalar result is printed.
+    /// Named export to invoke instead of the `wasi:cli/run` command entry point;
+    /// its scalar result is printed.
     #[cfg(feature = "component-model")]
     pub invoke_export: Option<String>,
     /// Arguments for the invoked export, as raw CLI strings (SR-59).
@@ -487,7 +361,7 @@ impl Default for KilndConfig {
             // Unbounded by default; an explicit `--fuel N` sets a finite
             // instruction budget that the engine now enforces (issue #270).
             max_fuel: u64::MAX,
-            max_memory: 64 * 1024 * 1024, // 64MB default
+            max_memory: DEFAULT_MAX_MEMORY,
             function_name: None,
             module_data: None,
             #[cfg(feature = "std")]
@@ -578,8 +452,6 @@ impl MemoryProfiler {
 pub struct RuntimeStats {
     /// Modules executed
     pub modules_executed: u32,
-    /// Components executed
-    pub components_executed: u32,
     /// Total fuel consumed (REAL — engine budget minus remaining, SR-42)
     pub fuel_consumed: u64,
     /// Peak guest linear-memory usage in bytes (REAL — Memory::peak_memory, SR-42)
@@ -590,8 +462,6 @@ pub struct RuntimeStats {
     pub wasi_functions_called: u64,
     /// Host functions registered
     pub host_functions_registered: usize,
-    /// Cross-component calls
-    pub cross_component_calls: u32,
 }
 
 /// Log handler for the engine's startup and progress lines.
@@ -699,12 +569,6 @@ impl KilndEngine {
             engine.init_wasi()?;
         }
 
-        // Initialize component model if enabled
-        #[cfg(feature = "component-model")]
-        if engine.config.enable_component_model {
-            engine.init_component_model()?;
-        }
-
         Ok(engine)
     }
 
@@ -796,254 +660,16 @@ impl KilndEngine {
         Ok(())
     }
 
-    /// Initialize component model support
-    #[cfg(feature = "component-model")]
-    fn init_component_model(&mut self) -> Result<()> {
-        let _ = self.logger.handle_minimal_log(LogLevel::Info, "Initializing component model");
-
-        // Component model initialization
-        // Component registry and linker will be created on-demand during execution
-        let _ = self.logger.handle_minimal_log(LogLevel::Info, "Component model initialized");
-        Ok(())
-    }
-
-    /// Detect if the binary is a WebAssembly component or module.
+    /// Whether the binary is a component. The header decides: two bytes of
+    /// version, then two bytes that are 1 for a component and 0 for a module.
     pub fn detect_component_format(&self, data: &[u8]) -> Result<bool> {
         if data.len() < 8 {
             return Ok(false);
         }
-
-        // Check for WASM magic number (0x00 0x61 0x73 0x6D)
-        if &data[0..4] == [0x00, 0x61, 0x73, 0x6D] {
-            // Check version to distinguish component vs module
-            let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-
-            // Version 1 = traditional module
-            // Component model uses different version encoding
-            Ok(version != 1)
-        } else {
-            // Not a WASM binary at all
-            Err(Error::parse_error("Invalid WebAssembly binary format"))
+        if data[..4] != [0x00, 0x61, 0x73, 0x6D] {
+            return Err(Error::parse_error("Invalid WebAssembly binary format"));
         }
-    }
-
-    /// Execute a component using the component model
-    ///
-    /// For WAC-composed P3 components with nested library components,
-    /// inter-component calls are routed through the nested component engines.
-    #[cfg(feature = "component-model")]
-    #[allow(clippy::too_many_lines)]
-    fn execute_component(&mut self, data: &[u8]) -> Result<()> {
-        #[cfg(feature = "component-model")]
-        {
-            use kiln_foundation::memory_init::MemoryInitializer;
-            MemoryInitializer::initialize()
-                .map_err(|_| Error::runtime_error("Failed to initialize memory system"))?;
-
-            let mut parsed_component = Box::new(
-                decode_component(data)
-                    .map_err(|_| Error::parse_error("Failed to parse component binary"))?,
-            );
-
-            // Create and initialize component instance (passes by reference to avoid stack overflow)
-            // This includes executing start functions and transitioning to Running state
-            // Note: WASI functions are already registered in host_registry from init_wasi()
-            use kiln_component::components::component_instantiation::ComponentInstance;
-            // Wrap host_registry in Arc for passing to component
-            use std::sync::Arc;
-            let registry_arc = Arc::new(self.host_registry.clone());
-
-            // Create WASI dispatcher BEFORE component instantiation so start functions
-            // can call WASI functions (e.g., C/C++ components call WASI during _initialize)
-            let wasi_handler: Option<Box<dyn kiln_foundation::traits::HostImportHandler>> = {
-                #[cfg(feature = "wasi")]
-                {
-                    if self.config.enable_wasi {
-                        match kiln_wasi::WasiDispatcher::with_defaults() {
-                            Ok(mut dispatcher) => {
-                                // Add filesystem preopens from CLI args and
-                                // register each as an allowed path so the sandbox
-                                // allow-list is actually enforced on the live path
-                                // (SR-50), not just populated on an unused object.
-                                register_preopens(&mut dispatcher, &self.config.wasi_fs_paths)?;
-                                let _ = self.logger.handle_minimal_log(
-                                    LogLevel::Info,
-                                    "WASI dispatcher connected to component instance",
-                                );
-                                Some(Box::new(dispatcher))
-                            },
-                            Err(_e) => {
-                                let _ = self.logger.handle_minimal_log(
-                                    LogLevel::Warn,
-                                    "Failed to create WASI dispatcher for component",
-                                );
-                                None
-                            },
-                        }
-                    } else {
-                        None
-                    }
-                }
-                #[cfg(not(feature = "wasi"))]
-                {
-                    None
-                }
-            };
-
-            let mut instance = ComponentInstance::from_parsed_with_handler(
-                0,
-                &mut *parsed_component,
-                Some(registry_arc),
-                wasi_handler,
-            )?;
-
-            let _ = self.logger.handle_minimal_log(
-                LogLevel::Info,
-                "Component initialized and running successfully",
-            );
-
-            // For P3-style components where the engine was swapped to a nested component's
-            // engine, set up a chained handler that routes:
-            // 1. WASI calls → WasiDispatcher
-            // 2. Inter-component calls → nested component engines
-            #[cfg(all(feature = "kiln-execution", feature = "wasi"))]
-            if self.config.enable_wasi && !instance.nested_component_instances.is_empty() {
-                if let Ok(wasi_dispatcher) = kiln_wasi::WasiDispatcher::with_defaults() {
-                    // Build inter-component route map and extract nested engines
-                    let mut routes: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let mut engines: std::collections::HashMap<
-                        usize,
-                        std::sync::Arc<
-                            std::sync::Mutex<kiln_runtime::engine::CapabilityAwareEngine>,
-                        >,
-                    > = std::collections::HashMap::new();
-
-                    for nested in instance.nested_component_instances.iter_mut() {
-                        for export_name in nested.exports.keys() {
-                            routes.insert(export_name.clone(), nested.instance_index as usize);
-                        }
-                        // Take the engine from the nested instance and wrap in Arc<Mutex>
-                        if let Some(engine) = nested.instance.runtime_engine.take() {
-                            engines.insert(
-                                nested.instance_index as usize,
-                                std::sync::Arc::new(std::sync::Mutex::new(*engine)),
-                            );
-                        }
-                    }
-
-                    let handler = InterComponentHandler {
-                        wasi: wasi_dispatcher,
-                        engines,
-                        routes,
-                    };
-                    instance.set_host_handler(Box::new(handler));
-                }
-            }
-
-            // get-arguments and get-directories allocate their guest-owned lists
-            // per call, once the guest's allocator is initialised (no pre-entry
-            // allocation).
-
-            // Direct Component-Model hosting (#344, AD-COMPONENT-HOST-001):
-            // if a specific export was requested with `--invoke`, invoke it and
-            // print its scalar result instead of running the `wasi:cli/run`
-            // command entry point.
-            if let Some(export_name) = self.config.invoke_export.clone() {
-                let _ = self
-                    .logger
-                    .handle_minimal_log(LogLevel::Info, "Invoking requested component export");
-
-                #[cfg(feature = "kiln-execution")]
-                let result = instance.call_function(&export_name, &[], Some(&self.host_registry));
-                #[cfg(not(feature = "kiln-execution"))]
-                let result = instance.call_function(&export_name, &[]);
-
-                match result {
-                    Ok(values) => {
-                        // User-facing result output on stdout.
-                        for value in &values {
-                            println!("{}", format_component_value(value));
-                        }
-                        return Ok(());
-                    },
-                    Err(e) => {
-                        #[cfg(feature = "std")]
-                        {
-                            eprintln!("Component export invocation error: {}", e);
-                        }
-                        return Err(e);
-                    },
-                }
-            }
-
-            // Check for WASI CLI entry point and invoke it
-            // Find wasi:cli/run export with any version
-            let run_export = instance
-                .exports
-                .iter()
-                .find(|e| e.name.starts_with("wasi:cli/run@"))
-                .map(|e| e.name.clone());
-
-            if let Some(export_name) = run_export {
-                let _ = self
-                    .logger
-                    .handle_minimal_log(LogLevel::Info, "Calling wasi:cli/run entry point");
-
-                // TODO: Pass actual command-line arguments from config
-                // For now, pass empty args (WASI components can get args from WASI functions)
-                let args = vec![];
-
-                // Pass the host_registry so component can call WASI functions
-                #[cfg(feature = "kiln-execution")]
-                let result = instance.call_function(&export_name, &args, Some(&self.host_registry));
-                #[cfg(not(feature = "kiln-execution"))]
-                let result = instance.call_function(&export_name, &args);
-
-                match result {
-                    Ok(_results) => {
-                        let _ = self
-                            .logger
-                            .handle_minimal_log(LogLevel::Info, "Component executed successfully");
-                    },
-                    Err(e) => {
-                        #[cfg(feature = "std")]
-                        {
-                            eprintln!("Component execution error: {}", e);
-                        }
-                        let _ = self
-                            .logger
-                            .handle_minimal_log(LogLevel::Error, "Component execution failed");
-                        // Propagate the error - don't swallow it!
-                        // Following the project's "fail loud and early" principle.
-                        return Err(e);
-                    },
-                }
-            } else {
-                let _ = self.logger.handle_minimal_log(
-                    LogLevel::Info,
-                    "No wasi:cli/run entry point found - component initialized only",
-                );
-            }
-
-            return Ok(());
-        }
-
-        #[cfg(not(feature = "component-model"))]
-        {
-            return Err(Error::runtime_error("Component model support not enabled"));
-        }
-
-        #[allow(unreachable_code)]
-        if false {
-
-            // Note: WASI functions are already registered with host_registry via init_wasi()
-            // Component can look them up when resolving imports
-        } else {
-            return Err(Error::runtime_error("Component model not initialized"));
-        }
-
-        Ok(())
+        Ok(data[6..8] == [1, 0])
     }
 
     /// Execute a traditional WebAssembly module
@@ -1161,7 +787,8 @@ impl KilndEngine {
             // its runtime grow cap. Propagate the engine's error verbatim so
             // the gate's reason (e.g. "rejected before allocation") reaches
             // the user instead of a generic load failure.
-            let module_handle = engine.load_module(data)?;
+            let module_handle =
+                engine.load_module(data).inspect_err(|e| report_invalid(data, e))?;
 
             // SR-65: name every import nothing resolves before instantiate
             // refuses the module, so the user sees which ones are missing.
@@ -1179,8 +806,7 @@ impl KilndEngine {
             let instance = engine.instantiate(module_handle)?;
 
             // Execute function - try common entry points
-            // SR-58 / #480: `--invoke <export>` must work on the meld-fused core
-            // path, not only on the direct-component path that RFC #46 refuses.
+            // SR-58 / #480: `--invoke <export>` works on a module meld fused.
             // meld emits each component export under its canonical WIT name
             // (e.g. `pulseengine:scry/analyzer@0.1.0#analyze`), so the name the
             // user passes resolves directly against the fused module — no new
@@ -1513,7 +1139,7 @@ impl KilndEngine {
                     // `ExitCode` ends here, not through `wasi:cli/exit`
                     // (SR-116, kiln#687).
                     let results = engine.execute(instance, entry, &[])?;
-                    run_result_status(&results)?;
+                    kiln_runtime::engine::run_result_status(&results)?;
                 } else {
                     // SR-58 / #480: a module with no command entry is very often
                     // a LIBRARY/reactor component (e.g. scry exports
@@ -1625,7 +1251,9 @@ impl KilndEngine {
 
             let file_size = metadata.len() as usize;
             if file_size > MAX_MODULE_SIZE {
-                return Err(Error::runtime_execution_error("Module file too large"));
+                return Err(Error::runtime_execution_error(
+                    "Module file is larger than 8 MiB, the most kiln reads",
+                ));
             }
 
             // For safety-critical mode, use bounded allocation
@@ -1676,7 +1304,8 @@ impl KilndEngine {
         }
     }
 
-    /// Execute a WebAssembly module or component
+    /// Execute a WebAssembly module. A component is refused before anything of
+    /// it is decoded or run (SR-124).
     pub fn execute_module(&mut self) -> Result<()> {
         let _ = self.logger.handle_minimal_log(LogLevel::Info, "Starting module execution");
 
@@ -1690,48 +1319,21 @@ impl KilndEngine {
             .module_data
             .ok_or_else(|| Error::parse_error("No module data provided for no_std execution"))?;
 
-        // Check if this is a component or module
-        let is_component = self.detect_component_format(&module_data)?;
+        if self.detect_component_format(&module_data)? {
+            return Err(Error::not_supported(
+                "kiln does not run unfused components yet: fuse it with meld first \
+                 (`meld fuse --exports world in.wasm -o out.wasm`), then run out.wasm",
+            ));
+        }
 
         // Resource limits are enforced for REAL, not from module_size estimates:
         //   - fuel: engine.set_fuel(max_fuel) traps at exhaustion (execute_traditional_module).
         //   - memory: --memory is wired to a runtime linear-memory cap enforced in
         //     memory.grow (SR-41). Usage is measured after the run, not estimated (SR-42).
 
-        // Route execution based on binary type
-        if is_component {
-            // Execute as WebAssembly component
-            #[cfg(feature = "component-model")]
-            {
-                if let Err(e) = self.execute_component(&module_data) {
-                    // Direct Component Model execution is not the supported path
-                    // (RFC #46): components are lowered to core modules by meld at
-                    // build time, and kiln runs the resulting core module. Surface
-                    // actionable guidance, but keep the underlying error.
-                    let _ = self.logger.handle_minimal_log(
-                        LogLevel::Error,
-                        "This file is a WebAssembly Component Model component. kiln \
-                         runs core modules; lower it first with `meld fuse <file> -o \
-                         <file>.core.wasm` and run the resulting core module (RFC #46).",
-                    );
-                    return Err(e);
-                }
-            }
-            #[cfg(not(feature = "component-model"))]
-            {
-                return Err(Error::runtime_error("Component model support not enabled"));
-            }
-        } else {
-            // Execute as traditional WebAssembly module
-            self.execute_traditional_module(&module_data)?;
-        }
-
-        // Update statistics. Real fuel_consumed / peak_memory / current_memory are
-        // recorded inside execute_traditional_module while the engine is live (SR-42);
-        // here we only bump the execution counters.
-        if is_component {
-            self.stats.components_executed += 1;
-        }
+        // Real fuel_consumed / peak_memory / current_memory are recorded inside
+        // while the engine is live (SR-42).
+        self.execute_traditional_module(&module_data)?;
 
         let _ = self
             .logger
@@ -1786,9 +1388,7 @@ pub struct SimpleArgs {
     /// Component interfaces to register
     #[cfg(feature = "component-model")]
     pub component_interfaces: Vec<String>,
-    /// Named component export to invoke directly (direct Component-Model hosting,
-    /// #344). When set, kilnd instantiates the component and invokes this export
-    /// instead of the `wasi:cli/run` command entry point.
+    /// Named export to invoke instead of the command entry point.
     #[cfg(feature = "component-model")]
     pub invoke_export: Option<String>,
     /// Raw `--arg` values for the invoked export (SR-59).
@@ -1877,14 +1477,24 @@ impl SimpleArgs {
                         "Options come before the module; ARGS after it go to the guest unchanged."
                     );
                     println!();
+                    println!(
+                        "  {bin_name} --fuel 1000000 --memory 2097152 fused.wasm --word-for-the-guest"
+                    );
+                    println!();
                     println!("Options:");
                     println!("  --function <name>     Function to execute (default: start)");
-                    println!("  --fuel <amount>       Maximum fuel limit");
                     println!(
-                        "  --import-map <path>   meld --emit-import-map JSON: the memory and \
-                         allocator of each host import of a fused --memory multi module"
+                        "  --fuel <amount>       How many instructions may run (modules and fused \
+                         components); does not limit memory for local variables"
                     );
-                    println!("  --memory <bytes>      Maximum memory limit");
+                    println!(
+                        "  --import-map <path>   File from meld fuse --emit-import-map; needed for a module \
+                         with several memories"
+                    );
+                    println!(
+                        "  --memory <bytes>      Limit for each memory, not for all together (modules and \
+                         fused components)"
+                    );
                     println!("  --no-std             Force no-std execution mode");
                     println!("  --memory-profile     Enable memory profiling");
                     println!("  --no-platform-opt    Disable platform optimizations");
@@ -1905,11 +1515,13 @@ impl SimpleArgs {
                     }
                     #[cfg(feature = "component-model")]
                     {
-                        println!("  --component [<path>]  Enable component model support");
                         println!(
-                            "  --invoke <export>     Invoke a named component export and print its result"
+                            "  --component [<path>]  Accepted for a fused component, without effect (limits go before it)"
                         );
-                        println!("  --interface <name>   Register component interface");
+                        println!(
+                            "  --invoke <export>     Invoke a named export and print its result"
+                        );
+                        println!("  --interface <name>   Accepted, without effect");
                     }
                     println!(
                         "  --arg <value>        Argument for the invoked export (repeat per \
@@ -1928,7 +1540,7 @@ impl SimpleArgs {
                 "--fuel" => {
                     i += 1;
                     if i < args.len() {
-                        result.max_fuel = args[i].parse().ok();
+                        result.max_fuel = Some(option_number("--fuel", &args[i]));
                     }
                 },
                 "--import-map" => {
@@ -1940,7 +1552,7 @@ impl SimpleArgs {
                 "--memory" => {
                     i += 1;
                     if i < args.len() {
-                        result.max_memory = args[i].parse().ok();
+                        result.max_memory = Some(option_number("--memory", &args[i]));
                     }
                 },
                 "--no-std" => {
@@ -1965,7 +1577,7 @@ impl SimpleArgs {
                     if i < args.len() {
                         result.wasi_version = match args[i].as_str() {
                             "preview2" => Some(WasiVersion::Preview2),
-                            _ => None,
+                            other => invalid_option_value("--wasi-version", other, "preview2"),
                         };
                     }
                 },
@@ -2001,6 +1613,7 @@ impl SimpleArgs {
                         if result.module_path.is_none() {
                             result.module_path = Some(args[i].clone());
                         }
+                        refuse_limit_after_component_path(bin_name, &args[i + 1..]);
                     }
                 },
                 #[cfg(feature = "component-model")]
@@ -2047,6 +1660,39 @@ impl SimpleArgs {
         }
 
         Ok(result)
+    }
+}
+
+/// Ends the process with a usage error (exit 2) for an option value kiln cannot
+/// read. Ignoring it would run the module without the limit the user asked for.
+#[cfg(feature = "std")]
+fn invalid_option_value(option: &str, value: &str, expected: &str) -> ! {
+    eprintln!("error: invalid value '{value}' for {option}: expected {expected}");
+    process::exit(2);
+}
+
+/// `--component <path>` reads like an option with a value, so a limit after it
+/// is meant for kiln. As a word for the guest (SR-128) it would do nothing.
+#[cfg(all(feature = "std", feature = "component-model"))]
+fn refuse_limit_after_component_path(bin_name: &str, rest: &[String]) {
+    for word in rest {
+        let option = word.split('=').next().unwrap_or(word);
+        if matches!(option, "--fuel" | "--memory") {
+            eprintln!("error: put the limits before --component: '{word}' comes after the path");
+            eprintln!(
+                "To pass it to the guest, give the path without --component: {bin_name} <path> {word}"
+            );
+            process::exit(2);
+        }
+    }
+}
+
+/// The whole number given to `option`; anything else is a usage error.
+#[cfg(feature = "std")]
+fn option_number<T: core::str::FromStr>(option: &str, value: &str) -> T {
+    match value.parse() {
+        Ok(number) => number,
+        Err(_) => invalid_option_value(option, value, "a whole number in range"),
     }
 }
 
@@ -2222,13 +1868,6 @@ pub fn run(bin_name: &str) -> Result<()> {
         config.component_interfaces = args.component_interfaces.clone();
         config.invoke_export = args.invoke_export.clone();
         config.call_args = args.call_args.clone();
-
-        if verbose && config.enable_component_model {
-            eprintln!(
-                "✓ Component model enabled with {} interfaces",
-                args.component_interfaces.len()
-            );
-        }
     }
 
     if verbose && config.enable_memory_profiling {
@@ -2274,7 +1913,6 @@ pub fn run(bin_name: &str) -> Result<()> {
                 let stats = engine.stats();
                 eprintln!("✓ Execution completed successfully");
                 eprintln!("  Modules executed: {}", stats.modules_executed);
-                eprintln!("  Components executed: {}", stats.components_executed);
                 eprintln!("  Fuel consumed: {}", stats.fuel_consumed);
                 eprintln!("  Peak memory: {} bytes", stats.peak_memory);
                 eprintln!(
@@ -2282,7 +1920,6 @@ pub fn run(bin_name: &str) -> Result<()> {
                     stats.host_functions_registered
                 );
                 eprintln!("  WASI functions called: {}", stats.wasi_functions_called);
-                eprintln!("  Cross-component calls: {}", stats.cross_component_calls);
 
                 // Display memory profiling if enabled — REAL guest linear-memory usage
                 // sampled from the instance after the run (SR-42), not the dead profiler

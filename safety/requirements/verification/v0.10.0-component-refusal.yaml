@@ -1,0 +1,17 @@
+artifacts:
+
+  - id: VER-SR124-001
+    type: verification
+    title: "SR-139: kiln refuses the two #480 probes unfused and names meld fuse; fused, both match wasmtime 51.0.2"
+    status: verified
+    release: v0.10.0
+    description: "Measured 2026-12-25 on aarch64-apple-darwin with the v0.10.0 candidate a2ac84d9, meld 0.73.0 and wasmtime 51.0.2. UNFUSED: kiln refused every call with exit code 1 and the message that names 'meld fuse --exports world in.wasm -o out.wasm'; the probes printed nothing. FUSED with that command: stdout, stderr and exit status are the same as wasmtime's on the unfused component, compared byte for byte. PLANT's probe lists a directory and returns 3: the file built in November (sha256 52d27cd4bf30a0169dcb1de04d6bd8ea52a63a7bab6da09d57f0080f47a0b030), refused in 4 forms of the command line; fused, 2 cases (the directory, a missing one), both exit 1. No checksum was noted in November; the link to the issue rests on the file time and the source. WITNESS's probe reads a file: the November file no longer exists, so it was rebuilt from the original source with Rust 1.94.0, 1.96.1, 1.97.0, 1.99.1 and 1.100.0; none has the size recorded then. 5 builds with 3 cases each (readable file, file with the word FAIL, missing file): 15 of 15 refused unfused, 15 of 15 the same as wasmtime when fused (exit 0, 1 and 1; with Rust 1.100.0 exit 0, 4 and 3). IN CI: kilnd/tests/component_refusal_tests.rs refuses a component in the program whatever the options say, in the library and in the witness harness; its test for a file over 8 MiB uses a core module. SIZE LIMIT with a component, run by hand: plant's probe filled up with a custom section to exactly 8 MiB gets the meld message, with one byte more the size limit; both exit 1 and print nothing. Not run on Linux with these probes."
+    fields:
+      method: test
+    links:
+      - type: verifies
+        target: SR-139
+    provenance:
+      created-by: ai
+      model: claude-opus-5-6
+      timestamp: 2026-12-25T12:37:50Z

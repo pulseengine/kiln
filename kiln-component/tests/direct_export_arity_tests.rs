@@ -55,8 +55,7 @@ fn param_arity_mismatch_component() -> Vec<u8> {
 }
 
 fn instantiate(bytes: &[u8]) -> kiln_error::Result<ComponentInstance> {
-    let mut parsed =
-        Box::new(kiln_decoder::component::decode_component(bytes).expect("fixture must decode"));
+    let mut parsed = Box::new(kiln_decoder::component::decode_component(bytes)?);
     ComponentInstance::from_parsed_with_handler(0, &mut parsed, None, None)
 }
 
