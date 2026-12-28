@@ -7,7 +7,6 @@
 &nbsp;
 
 [![CI](https://github.com/pulseengine/kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/pulseengine/kiln/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/pulseengine/kiln/graph/badge.svg)](https://codecov.io/gh/pulseengine/kiln)
 ![Rust](https://img.shields.io/badge/Rust-CE422B?style=flat-square&logo=rust&logoColor=white&labelColor=1a1b27)
 ![WebAssembly](https://img.shields.io/badge/WebAssembly-654FF0?style=flat-square&logo=webassembly&logoColor=white&labelColor=1a1b27)
 ![no_std](https://img.shields.io/badge/no__std-compatible-654FF0?style=flat-square&labelColor=1a1b27)
@@ -35,17 +34,11 @@
 
 Meld fuses. Loom weaves. Synth transpiles. Kiln fires. Sigil seals.
 
-A Rust implementation of a WebAssembly runtime with full Component Model and WASI 0.2 support. Designed for safety-critical embedded systems with bounded allocations, deterministic execution, and a modular `no_std` architecture for automotive, medical, and aerospace environments.
+A Rust implementation of a WebAssembly runtime for core modules, and for components fused with [meld](https://github.com/pulseengine/meld), with WASI 0.2 support. Designed for safety-critical embedded systems with bounded allocations, deterministic execution, and a modular `no_std` architecture for automotive, medical, and aerospace environments.
 
 Kiln bridges the gap between WebAssembly's portability and the strict requirements of safety-critical deployment. It runs on everything from cloud servers to bare-metal Cortex-M targets.
 
-> **Known faults: kiln can give a wrong result for a component.** In kiln v0.3.5 to v0.9.1, `--invoke` on a component with three or more exported functions can run a different function than the one you named, and still exit with code 0. In our test, the second function ran the third one. In rare cases a plain run without `--invoke` is affected too: it can start another function than `run`, or the wrong module when a component refers to its own modules through an outer alias.
->
-> A second fault affects components with a single exported function too: when a module inside a component computes the starting value of a global from an imported global, kiln uses 0 for the imported one. In files written by hand we also saw kiln pick the wrong function or memory when a component passes them on under new names.
->
-> Core modules that you start with the `kiln` program are not affected by these two faults. Until a fixed version is out, run components with wasmtime. For simple components, running `meld fuse in.wasm -o out.wasm` first and then `kiln --invoke <name> out.wasm` also works; we tested this with meld 0.73.0 and kiln v0.5.0 to v0.9.1. Compare one result you know. For components with outer aliases, or with functions passed on under new names, use wasmtime.
->
-> **This is not a complete list.**
+> **If you use kiln v0.3.5 to v0.9.1, update to v0.10.0.** The older versions can give a wrong result for a component that isn't fused, and still exit with code 0: `--invoke` can run another function than the one you named, a plain run can start the wrong one, and a global can start with the wrong value. v0.10.0 refuses such components. The [release notes](.github/release-notes/v0.10.0.md) name the other faults it repairs and those we know of that remain.
 
 ## Quick Start
 
@@ -55,15 +48,16 @@ git clone https://github.com/pulseengine/kiln
 cd kiln
 cargo build --bin kiln --features "std,kiln-execution"
 
-# Run a WebAssembly component
-./target/debug/kiln --component your_component.wasm
+# Run a WebAssembly component: fuse it with meld first
+meld fuse --exports world your_component.wasm -o fused.wasm
+./target/debug/kiln fused.wasm
 ```
 
 ## Architecture
 
 - **`kilnd/`** — Runtime CLI crate (builds the `kiln` binary)
 - **`kiln-runtime/`** — Execution engine
-- **`kiln-component/`** — Component Model support
+- **`kiln-component/`** — Component Model library; the `kiln` program does not use it yet
 - **`kiln-decoder/`** — Binary format parsing
 - **`kiln-foundation/`** — Core types and bounded collections
 - **`cargo-kiln/`** — Build tooling
@@ -71,14 +65,17 @@ cargo build --bin kiln --features "std,kiln-execution"
 ## Usage
 
 ```bash
-# Basic component execution
-kiln --component component.wasm
+# Run a component: fuse it into a core module first
+meld fuse --exports world component.wasm -o fused.wasm
+kiln fused.wasm
 
-# With WASI support
-kiln --component --wasi component.wasm
+# Fuse a program with its libraries: kiln needs meld's map to know whose
+# memory a system call means
+meld fuse --exports world app.wasm lib.wasm -o fused.wasm --emit-import-map map.json
+kiln --import-map map.json fused.wasm
 
 # Set resource limits
-kiln --component --fuel 100000 --memory 1048576 component.wasm
+kiln --fuel 100000 --memory 2097152 fused.wasm
 
 # kiln's options go before the module; everything after it is the guest's
 # argv, as with `wasmtime run`
@@ -88,6 +85,11 @@ kiln --dir . tool.wasm check - --format json
 # `wasmtime run --dir`; --dir HOST uses HOST as the name
 kiln --dir ./data::/data tool.wasm
 ```
+
+kiln does not run unfused components yet and refuses them before anything runs.
+A component that exports two versions of `wasi:cli/run` is refused after fusing
+as well, because kiln doesn't guess which one to start.
+kiln reads files up to 8 MiB.
 
 ## Building
 
@@ -104,16 +106,17 @@ cargo test --workspace
 
 ## Current Status
 
-**Early Development** — Basic WebAssembly component execution is working:
+**Early Development** — Basic WebAssembly component execution is working, once meld has fused the component:
 
 ```bash
-./target/debug/kiln --component hello_rust.wasm
+meld fuse --exports world hello_rust.wasm -o hello_rust.core.wasm
+./target/debug/kiln hello_rust.core.wasm
 # Output: Hello wasm component world from Rust!
 ```
 
 ### Working
 
-- WebAssembly Component Model parsing and instantiation
+- Components fused with `meld fuse`
 - WASI 0.2 stdout/stderr output (`wasi:cli/stdout`, `wasi:io/streams`)
 - WASI 0.2 arguments, environment (`--wasi-env NAME`) and exit status for meld-fused command components
 - WASI 0.2 filesystem under `--dir HOST::GUEST` preopens: open, read and write (including via streams and append), stat, read-directory, create and remove directories, unlink and rename
@@ -124,8 +127,7 @@ cargo test --workspace
 ### In Progress
 
 - WASI filesystem error reporting as in wasmtime: a path the sandbox refuses ends the run instead of returning an error code to the guest, and a `..` that stays inside the preopen is refused (SR-106)
-- Cross-component function calls
-- Full Component Model linking
+- Running components without fusing them first
 
 ## Verification &amp; correctness
 

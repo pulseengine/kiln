@@ -101,22 +101,16 @@ impl FormatTestData {
         data.push(0x73)?;
         data.push(0x6d)?;
 
-        // Component version (0x0a)
-        data.push(0x0a)?;
+        // Component version
+        data.push(0x0d)?;
         data.push(0x00)?;
         data.push(0x01)?;
         data.push(0x00)?;
 
-        // Component type section
-        data.push(0x01)?;
-        data.push(0x03)?;
-        data.push(0x00)?;
-        data.push(0x01)?;
-
-        // Empty component type
-        data.push(0x60)?;
-        data.push(0x00)?;
-        data.push(0x00)?;
+        // Type section with one component function: no parameters, no result
+        for &b in &[0x07, 0x05, 0x01, 0x40, 0x00, 0x01, 0x00] {
+            data.push(b)?;
+        }
 
         Ok(data)
     }
@@ -583,7 +577,7 @@ mod tests {
         assert_eq!(component.get(1).unwrap(), 0x61);
         assert_eq!(component.get(2).unwrap(), 0x73);
         assert_eq!(component.get(3).unwrap(), 0x6d);
-        assert_eq!(component.get(4).unwrap(), 0x0a); // Component version
+        assert_eq!(component.get(4).unwrap(), 0x0d); // Component version
     }
 
     #[test]

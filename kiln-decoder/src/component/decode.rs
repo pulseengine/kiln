@@ -127,7 +127,7 @@ mod component_decode {
                     }
 
                     // If this is a component type section, also try to parse it as such
-                    match parse_component_type_section(section_bytes) {
+                    match parse_component_type_section(section_bytes, 0) {
                         Ok((types, _)) => {
                             // Add component types to component
                             component.types.extend(types);
@@ -139,7 +139,7 @@ mod component_decode {
                 },
                 binary::COMPONENT_COMPONENT_SECTION_ID => {
                     // Component section
-                    match parse_component_section(section_bytes) {
+                    match parse_component_section(section_bytes, 1) {
                         Ok((components, _)) => {
                             component.components.extend(components);
                         },
@@ -230,6 +230,7 @@ mod component_decode {
                 },
             }
         }
+        crate::validate::validate(bytes)?;
 
         Ok(component)
     }

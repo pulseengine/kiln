@@ -1431,14 +1431,14 @@ pub enum Instruction<P: MemoryProvider + Clone + core::fmt::Debug + PartialEq + 
     Unreachable,
     Nop,
     Block {
-        block_type_idx: u32,
-    }, // Block with type index
+        block_type: BlockType,
+    },
     Loop {
-        block_type_idx: u32,
-    }, // Loop with type index
+        block_type: BlockType,
+    },
     If {
-        block_type_idx: u32,
-    }, // If with type index
+        block_type: BlockType,
+    },
     Else,
     End,
     Br(LabelIdx),
@@ -1468,12 +1468,12 @@ pub enum Instruction<P: MemoryProvider + Clone + core::fmt::Debug + PartialEq + 
     ThrowRef,
     /// Modern try_table block with catch handlers (opcode 0x1F)
     TryTable {
-        block_type_idx: u32,
+        block_type: BlockType,
         handlers: BoundedVec<CatchHandler, MAX_CATCH_HANDLERS, P>,
     },
     /// Legacy try block (opcode 0x06)
     Try {
-        block_type_idx: u32,
+        block_type: BlockType,
     },
     /// Legacy catch clause - tag index (opcode 0x07)
     Catch(TagIdx),
@@ -2082,17 +2082,17 @@ impl<P: MemoryProvider + Default + Clone + core::fmt::Debug + PartialEq + Eq + D
         match self {
             Instruction::Unreachable => checksum.update_slice(&[0x00]),
             Instruction::Nop => checksum.update_slice(&[0x01]),
-            Instruction::Block { block_type_idx } => {
+            Instruction::Block { block_type } => {
                 checksum.update_slice(&[0x02]);
-                block_type_idx.update_checksum(checksum);
+                block_type.update_checksum(checksum);
             },
-            Instruction::Loop { block_type_idx } => {
+            Instruction::Loop { block_type } => {
                 checksum.update_slice(&[0x03]);
-                block_type_idx.update_checksum(checksum);
+                block_type.update_checksum(checksum);
             },
-            Instruction::If { block_type_idx } => {
+            Instruction::If { block_type } => {
                 checksum.update_slice(&[0x04]);
-                block_type_idx.update_checksum(checksum);
+                block_type.update_checksum(checksum);
             },
             Instruction::Else => checksum.update_slice(&[0x05]),
             Instruction::End => checksum.update_slice(&[0x0B]),
@@ -2561,17 +2561,17 @@ impl<PInstr: MemoryProvider + Default + Clone + core::fmt::Debug + PartialEq + E
         match self {
             Instruction::Unreachable => writer.write_u8(0x00)?,
             Instruction::Nop => writer.write_u8(0x01)?,
-            Instruction::Block { block_type_idx } => {
+            Instruction::Block { block_type } => {
                 writer.write_u8(0x02)?;
-                writer.write_u32_le(*block_type_idx)?;
+                block_type.write(writer)?;
             },
-            Instruction::Loop { block_type_idx } => {
+            Instruction::Loop { block_type } => {
                 writer.write_u8(0x03)?;
-                writer.write_u32_le(*block_type_idx)?;
+                block_type.write(writer)?;
             },
-            Instruction::If { block_type_idx } => {
+            Instruction::If { block_type } => {
                 writer.write_u8(0x04)?;
-                writer.write_u32_le(*block_type_idx)?;
+                block_type.write(writer)?;
             },
             Instruction::Else => writer.write_u8(0x05)?,
             Instruction::End => writer.write_u8(0x0B)?,
@@ -3043,16 +3043,16 @@ impl<PInstr: MemoryProvider + Default + Clone + core::fmt::Debug + PartialEq + E
             0x00 => Ok(Instruction::Unreachable),
             0x01 => Ok(Instruction::Nop),
             0x02 => {
-                let block_type_idx = reader.read_u32_le()?;
-                Ok(Instruction::Block { block_type_idx })
+                let block_type = BlockType::read(reader)?;
+                Ok(Instruction::Block { block_type })
             },
             0x03 => {
-                let block_type_idx = reader.read_u32_le()?;
-                Ok(Instruction::Loop { block_type_idx })
+                let block_type = BlockType::read(reader)?;
+                Ok(Instruction::Loop { block_type })
             },
             0x04 => {
-                let block_type_idx = reader.read_u32_le()?;
-                Ok(Instruction::If { block_type_idx })
+                let block_type = BlockType::read(reader)?;
+                Ok(Instruction::If { block_type })
             },
             0x05 => Ok(Instruction::Else),
             0x0B => Ok(Instruction::End),
@@ -4315,7 +4315,54 @@ impl Default for BlockType {
     }
 }
 
-// Duplicate implementation removed completely
+/// The stored form starts with a byte of its own for each kind, so that a type
+/// index can never be read as a value type.
+impl BlockType {
+    const EMPTY: u8 = 0;
+    const VALUE: u8 = 1;
+    const TYPE_INDEX: u8 = 2;
+
+    fn write(&self, writer: &mut WriteStream<'_>) -> kiln_error::Result<()> {
+        match self {
+            BlockType::Value(None) => writer.write_u8(Self::EMPTY),
+            BlockType::Value(Some(value_type)) => {
+                writer.write_u8(Self::VALUE)?;
+                writer.write_u8(value_type.to_binary())
+            },
+            BlockType::FuncType(index) => {
+                writer.write_u8(Self::TYPE_INDEX)?;
+                writer.write_u32_le(*index)
+            },
+        }
+    }
+
+    fn read(reader: &mut ReadStream<'_>) -> kiln_error::Result<Self> {
+        match reader.read_u8()? {
+            Self::EMPTY => Ok(BlockType::Value(None)),
+            Self::VALUE => Ok(BlockType::Value(Some(ValueType::from_binary(
+                reader.read_u8()?,
+            )?))),
+            Self::TYPE_INDEX => Ok(BlockType::FuncType(reader.read_u32_le()?)),
+            _ => Err(Error::parse_error("Unknown kind of block type")),
+        }
+    }
+}
+
+impl Checksummable for BlockType {
+    fn update_checksum(&self, checksum: &mut Checksum) {
+        match self {
+            BlockType::Value(None) => checksum.update_slice(&[Self::EMPTY]),
+            BlockType::Value(Some(value_type)) => {
+                checksum.update_slice(&[Self::VALUE]);
+                value_type.update_checksum(checksum);
+            },
+            BlockType::FuncType(index) => {
+                checksum.update_slice(&[Self::TYPE_INDEX]);
+                index.update_checksum(checksum);
+            },
+        }
+    }
+}
 
 // Constants for aggregate types
 pub const MAX_STRUCT_FIELDS: usize = 64;

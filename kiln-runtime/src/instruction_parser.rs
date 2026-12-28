@@ -21,6 +21,11 @@ type InstructionVec = Vec<Instruction<InstructionProvider>>;
 
 type TargetVec = BoundedVec<u32, 20000, InstructionProvider>;
 
+/// The parser and the type check cut the same bytes into other instructions
+#[cfg(feature = "std")]
+pub(crate) const DIFFERENT_INSTRUCTIONS: &str =
+    "The interpreter reads other instructions than the type check";
+
 /// Parse WebAssembly bytecode into runtime instructions with a provided memory provider
 pub fn parse_instructions_with_provider(
     bytecode: &[u8],
@@ -52,6 +57,10 @@ pub fn parse_instructions_with_provider(
         );
     }
 
+    // What runs has to be what was checked: both must see the same instructions
+    #[cfg(feature = "std")]
+    let mut checked = kiln_decoder::validate::InstructionStarts::new(bytecode);
+
     // WebAssembly function bodies should end with 0x0B (End)
     // Parse until we reach the end of bytecode - the last byte should be 0x0B
     while offset < bytecode.len() {
@@ -76,6 +85,11 @@ pub fn parse_instructions_with_provider(
                     "Function parsing appears stuck in infinite loop",
                 ));
             }
+        }
+
+        #[cfg(feature = "std")]
+        if checked.next_start()? != Some(offset) {
+            return Err(Error::parse_error(DIFFERENT_INSTRUCTIONS));
         }
 
         let (instruction, consumed) =
@@ -108,6 +122,11 @@ pub fn parse_instructions_with_provider(
             }
             break;
         }
+    }
+
+    #[cfg(feature = "std")]
+    if offset != bytecode.len() || checked.next_start()?.is_some() {
+        return Err(Error::parse_error(DIFFERENT_INSTRUCTIONS));
     }
 
     Ok(instructions)
@@ -153,22 +172,19 @@ fn parse_instruction_with_provider(
             // Block with block type
             let (block_type, bt_bytes) = parse_block_type(bytecode, offset + 1)?;
             consumed += bt_bytes;
-            let block_type_idx = block_type_to_index(&block_type);
-            Instruction::Block { block_type_idx }
+            Instruction::Block { block_type }
         },
         0x03 => {
             // Loop with block type
             let (block_type, bt_bytes) = parse_block_type(bytecode, offset + 1)?;
             consumed += bt_bytes;
-            let block_type_idx = block_type_to_index(&block_type);
-            Instruction::Loop { block_type_idx }
+            Instruction::Loop { block_type }
         },
         0x04 => {
             // If with block type
             let (block_type, bt_bytes) = parse_block_type(bytecode, offset + 1)?;
             consumed += bt_bytes;
-            let block_type_idx = block_type_to_index(&block_type);
-            Instruction::If { block_type_idx }
+            Instruction::If { block_type }
         },
         0x05 => Instruction::Else,
         // Exception handling instructions (exception handling proposal)
@@ -176,8 +192,7 @@ fn parse_instruction_with_provider(
             // try (legacy) - takes block type
             let (block_type, bt_bytes) = parse_block_type(bytecode, offset + 1)?;
             consumed += bt_bytes;
-            let block_type_idx = block_type_to_index(&block_type);
-            Instruction::Try { block_type_idx }
+            Instruction::Try { block_type }
         },
         0x07 => {
             // catch (legacy) - takes tag index
@@ -309,7 +324,6 @@ fn parse_instruction_with_provider(
             // try_table - takes block type + catch handler list
             let (block_type, bt_bytes) = parse_block_type(bytecode, offset + 1)?;
             consumed += bt_bytes;
-            let block_type_idx = block_type_to_index(&block_type);
 
             // Parse handler count
             let (handler_count, handler_bytes) = read_leb128_u32(bytecode, offset + consumed)?;
@@ -369,7 +383,7 @@ fn parse_instruction_with_provider(
             }
 
             Instruction::TryTable {
-                block_type_idx,
+                block_type,
                 handlers,
             }
         },
@@ -379,7 +393,7 @@ fn parse_instruction_with_provider(
         0x1B => Instruction::Select,
         0x1C => {
             // select t* - typed select instruction
-            // Format: 0x1C followed by count of types (LEB128) and each type byte
+            // Format: 0x1C followed by count of types (LEB128) and each type
             let (type_count, bytes) = read_leb128_u32(bytecode, offset + 1)?;
             consumed += bytes;
 
@@ -387,14 +401,8 @@ fn parse_instruction_with_provider(
             let mut types = kiln_foundation::bounded::BoundedVec::new(provider.clone())?;
 
             for _ in 0..type_count {
-                if offset + consumed >= bytecode.len() {
-                    return Err(Error::parse_error(
-                        "Unexpected end of bytecode in select t*",
-                    ));
-                }
-                let type_byte = bytecode[offset + consumed];
-                consumed += 1;
-                let vt = decode_value_type(type_byte)?;
+                let (vt, bytes) = parse_value_type(bytecode, offset + consumed)?;
+                consumed += bytes;
                 types.push(vt)?;
             }
 
@@ -842,13 +850,9 @@ fn parse_instruction_with_provider(
                     // memory.init: data_idx, mem_idx
                     let (data_idx, bytes_read) = read_leb128_u32(bytecode, offset + consumed)?;
                     consumed += bytes_read;
-                    // mem_idx
-                    if offset + consumed >= bytecode.len() {
-                        return Err(Error::parse_error("Unexpected end in memory.init"));
-                    }
-                    let mem_idx = bytecode[offset + consumed];
-                    consumed += 1;
-                    Instruction::MemoryInit(data_idx, mem_idx as u32)
+                    let (mem_idx, bytes_read2) = read_leb128_u32(bytecode, offset + consumed)?;
+                    consumed += bytes_read2;
+                    Instruction::MemoryInit(data_idx, mem_idx)
                 },
                 0x09 => {
                     // data.drop: data_idx
@@ -1760,6 +1764,25 @@ fn decode_value_type(b: u8) -> Result<kiln_foundation::types::ValueType> {
     }
 }
 
+/// Parse a value type, returning it and the number of bytes consumed.
+///
+/// `ref null ht` (0x63) and `ref ht` (0x64) carry a heap type of one or more
+/// bytes; every other value type is a single byte.
+fn parse_value_type(
+    bytecode: &[u8],
+    offset: usize,
+) -> Result<(kiln_foundation::types::ValueType, usize)> {
+    let b = *bytecode
+        .get(offset)
+        .ok_or_else(|| Error::parse_error("Unexpected end while parsing value type"))?;
+    let value_type = decode_value_type(b)?;
+    let heap_bytes = match b {
+        0x63 | 0x64 => read_leb128_s33(bytecode, offset + 1)?.1,
+        _ => 0,
+    };
+    Ok((value_type, 1 + heap_bytes))
+}
+
 /// Parse a block type, returning the BlockType and the number of bytes consumed.
 ///
 /// Block types in WebAssembly are encoded as s33 (signed 33-bit LEB128):
@@ -2202,31 +2225,6 @@ pub(crate) fn read_leb128_i64(data: &[u8], offset: usize) -> Result<(i64, usize)
     }
 
     Ok((result, consumed))
-}
-
-/// Convert BlockType to a type index for instruction storage
-fn block_type_to_index(block_type: &BlockType) -> u32 {
-    match block_type {
-        BlockType::Value(None) => 0x40, // Empty type
-        BlockType::Value(Some(kiln_foundation::types::ValueType::I32)) => 0x7F,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::I64)) => 0x7E,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::F32)) => 0x7D,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::F64)) => 0x7C,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::V128)) => 0x7B,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::I16x8)) => 0x7A,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::FuncRef)) => 0x70,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::ExternRef)) => 0x6F,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::ExnRef)) => 0x69,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::AnyRef)) => 0x6E,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::EqRef)) => 0x6D,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::I31Ref)) => 0x6C,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::StructRef(_))) => 0x6B,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::ArrayRef(_))) => 0x6A,
-        BlockType::Value(Some(kiln_foundation::types::ValueType::NullFuncRef)) => 0x73,
-        BlockType::FuncType(idx) => *idx,
-        // Handle any other value types with a default
-        BlockType::Value(Some(_)) => 0x40, // Default to empty type for unknown types
-    }
 }
 
 /// Parse a heap type from bytecode (s33 encoding)

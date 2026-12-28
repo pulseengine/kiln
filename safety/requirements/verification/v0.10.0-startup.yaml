@@ -1,0 +1,19 @@
+artifacts:
+
+  - id: VER-SR129-001
+    type: verification
+    title: "SR-129: kiln starts a 4.4 MB fused component in 0.15 to 0.20 s in CI, and no provider buffer is copied per function or instruction"
+    status: verified
+    release: v0.10.0
+    description: "TIME, point (2). The CI job 'Fused sieve startup within 2.0 s (SR-129)' runs 'kiln --wasi --import-map sieve.map.json sieve.fused.wasm --version' five times on sieve 0.4.6 fused with meld (4,366,832 bytes) and fails above a median of 2.0 s. Four runs on main, before the release commit: run 51572210351 on ad5a43c1, median 0.155 s; run 51675582646 on df05959e, 0.155 s; runs 51776625744 and 51779514007 on b081a058, 0.202 s and 0.171 s. The required 1.0 s is about five times the slowest of these. In each run the control rejected kiln v0.9.0, which ended with an error after 15 to 22 s. On an aarch64-apple-darwin machine at load 3.4 the v0.10.0 candidate a2ac84d9 took 0.27 s in the first run and 0.09 s in the next four (median 0.09 s). Both use sieve 0.4.6 instead of the 0.4.3 of the first measurement; the file is slightly larger. NO COPY, point (1). Test kiln-foundation heap_provider::tests::clone_keeps_capacity_and_written_bytes: the clone of a 64 KiB provider that holds 104 bytes holds 104 bytes. Test kiln-runtime instruction_parser::tests::br_table_parse_does_not_copy_the_provider_buffer: 64 br_table instructions parse in under 10 ms; it compares a time and does not count copies. Read in the code, not tested: while a module loads, each function gets a clone of one provider that stays empty (kiln-runtime/src/module.rs, shared_provider), so there is no buffer to copy."
+    fields:
+      method: test
+    links:
+      - type: verifies
+        target: SR-129
+      - type: verifies
+        target: AD-STARTUP-001
+    provenance:
+      created-by: ai
+      model: claude-opus-5-6
+      timestamp: 2026-12-25T12:31:10Z

@@ -15,7 +15,7 @@ artifacts:
   - id: SR-124
     type: requirement
     title: kiln refuses an unfused component with an error that names meld fusion as the required step
-    status: approved
+    status: deprecated
     description: "From #480 comments of 2026-11-19 (plant and witness). A plain cargo wasm32-wasip2 build of a Rust main exports wasi:cli/run@0.2.0 and is not meld-fused. kiln 0.7.3 and kiln 0.8.0 refuse it with E03ED 'No core instance exports _start', which does not say what to do; wasmtime runs it. Under the RFC #46 architecture meld lowers components to core modules at build time, and running unfused components is not a runtime feature. The maintainer chose to refuse (option dialogue, 2026-11-20). REQUIRED: kiln shall refuse any unfused component input, exiting non-zero with an error that names 'meld fuse' as the required step, before executing any guest code. Verified by: plant's and witness's #480 probes exit non-zero with the meld message; a meld-fused build of each still runs and matches wasmtime's stdout and exit status. Release unassigned."
     tags: [component, entry-point, wasip2, north-star-o5]
     links:
@@ -25,6 +25,8 @@ artifacts:
       created-by: ai
       model: claude-opus-5-5
       timestamp: 2026-11-20T07:10:00Z
+    fields:
+      current-state: "Replaced by SR-139. The text above is unchanged."
 
   - id: SR-125
     type: requirement

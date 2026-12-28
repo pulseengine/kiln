@@ -446,6 +446,7 @@ impl CapabilityAwareEngine {
     /// module defines gets a runtime grow cap (SR-41/44/47/48).
     pub fn set_resource_limits(&mut self, limits: EngineResourceLimits) {
         self.resource_limits = Some(limits);
+        self.inner.set_exception_byte_limit(limits.max_memory_bytes());
     }
 
     /// Set the host function registry for WASI and custom host functions
@@ -713,6 +714,9 @@ impl CapabilityEngine for CapabilityAwareEngine {
         let manifest_limits = extract_resource_limits_from_binary(binary)?
             .and_then(|section| section.max_memory_usage)
             .map(EngineResourceLimits::from_max_memory_bytes);
+        if let Some(manifest) = manifest_limits {
+            self.inner.tighten_exception_byte_limit(manifest.max_memory_bytes());
+        }
 
         // SR-45 precedence: when BOTH a host CLI bound (`--memory`) and a
         // manifest bound exist, the MOST-RESTRICTIVE (minimum) wins — the

@@ -104,7 +104,15 @@ impl WastEngine {
     /// Load and instantiate a WebAssembly module from binary data
     pub fn load_module(&mut self, name: Option<&str>, wasm_binary: &[u8]) -> Result<()> {
         // Decode the WASM binary into a KilnModule
-        let kiln_module = decode_module(wasm_binary).map_err(|e| anyhow::anyhow!("{}", e))?;
+        let kiln_module = decode_module(wasm_binary).map_err(|e| {
+            let reason = kiln_decoder::validate::check(wasm_binary).err();
+            match reason {
+                Some(reason) if e.code == kiln_error::codes::VALIDATION_FAILURE => {
+                    anyhow::anyhow!("Module validation failed: {reason}")
+                },
+                _ => anyhow::anyhow!("{}", e),
+            }
+        })?;
 
         // Extract precise type info from kiln_module and binary before
         // the lossy conversion to runtime Module

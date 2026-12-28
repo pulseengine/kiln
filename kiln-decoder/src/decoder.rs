@@ -36,32 +36,10 @@ pub fn decode_module(binary: &[u8]) -> Result<KilnModule> {
     crate::streaming_decoder::decode_module_streaming(binary)
 }
 
-/// Decode a WebAssembly module from binary format (no_std version)
+/// Refuses every module: the type check at load exists only with `std`.
 #[cfg(not(feature = "std"))]
-pub fn decode_module(binary: &[u8]) -> Result<KilnModule<DecoderProvider>> {
-    // Use the streaming decoder for minimal memory usage
-    let module = crate::streaming_decoder::decode_module_streaming(binary)?;
-    // Convert from the streaming decoder's provider to our provider
-    // This is a temporary conversion - ideally we'd use the same provider
-    Ok(convert_module_provider(module))
-}
-
-/// Convert a module from one provider to another (std version)
-#[cfg(feature = "std")]
-fn convert_module_provider(source: KilnModule) -> KilnModule {
-    // In std mode, no conversion needed
-    source
-}
-
-/// Convert a module from one provider to another (no_std version)
-#[cfg(not(feature = "std"))]
-fn convert_module_provider(
-    _source: KilnModule<NoStdProvider<8192>>,
-) -> KilnModule<DecoderProvider> {
-    // For now, create a new empty module
-    // In a real implementation, we would copy all fields
-    let provider = DecoderProvider::default();
-    KilnModule::default()
+pub fn decode_module(_binary: &[u8]) -> Result<KilnModule<DecoderProvider>> {
+    Err(crate::streaming_decoder::NO_CHECK_WITHOUT_STD)
 }
 
 /// Convert import descriptor from foundation to format types (std version)

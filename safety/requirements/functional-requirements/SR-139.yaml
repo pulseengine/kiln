@@ -1,0 +1,20 @@
+artifacts:
+
+  - id: SR-139
+    type: requirement
+    title: "kiln refuses any unfused component before anything of it runs: up to 8 MiB with the meld command, above that with the size limit"
+    status: verified
+    release: v0.10.0
+    description: "Replaces SR-124, which asked for the meld message at any size. kiln reads files up to 8 MiB, and fusing does not help with a larger one. REQUIRED: kiln shall refuse every unfused component before executing any guest code, whatever the options say, and exit non-zero. Up to 8 MiB the error shall name 'meld fuse' as the required step; above 8 MiB it shall name the size limit. Verified by: the two probes from #480 exit non-zero with the meld message; a meld-fused build of each runs and matches wasmtime's stdout and exit status; a component over 8 MiB is refused with the size limit."
+    tags: [component, entry-point, wasip2, north-star-o5]
+    links:
+      - type: derives-from
+        target: SR-124
+      - type: refines
+        target: SR-57
+    provenance:
+      created-by: ai
+      model: claude-opus-5-6
+      timestamp: 2026-12-25T12:39:00Z
+    fields:
+      current-state: "Of 4,750 components up to 8 MiB on the development machine all were refused with the meld command; 335 fused files and 2,381 core modules behaved as before."

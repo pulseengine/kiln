@@ -1,0 +1,15 @@
+(component
+  (core module $A (global (export "g") i32 (i32.const 42)))
+  (core instance $a (instantiate $A))
+  (alias core export $a "g" (core global $g))
+  (core instance $x (export "g" (global $g)))
+  (core module $M
+    (import "a" "g" (global $g i32))
+    (global $own i32 (i32.add (global.get $g) (i32.const 1)))
+    (func (export "run") (result i32)
+      (if (i32.ne (global.get $own) (i32.const 43)) (then unreachable))
+      (i32.const 0)))
+  (core instance $i (instantiate $M (with "a" (instance $x))))
+  (func $run (result (result)) (canon lift (core func $i "run")))
+  (instance $r (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.6" (instance $r)))

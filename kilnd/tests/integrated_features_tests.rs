@@ -303,12 +303,10 @@ mod tests {
 
         // Verify default values
         assert_eq!(stats.modules_executed, 0);
-        assert_eq!(stats.components_executed, 0);
         assert_eq!(stats.fuel_consumed, 0);
         assert_eq!(stats.peak_memory, 0);
         assert_eq!(stats.wasi_functions_called, 0);
         assert_eq!(stats.host_functions_registered, 0);
-        assert_eq!(stats.cross_component_calls, 0);
     }
 
     /// Test error handling for invalid configurations

@@ -842,7 +842,7 @@ impl ComponentInstance {
         parsed: &mut kiln_format::component::Component,
         host_registry: Option<std::sync::Arc<kiln_host::CallbackRegistry>>,
     ) -> Result<Self> {
-        Self::from_parsed_internal(id, parsed, host_registry, None, false)
+        Self::from_parsed_internal(id, parsed, host_registry, None, false, &mut Vec::new())
     }
 
     /// Create a ComponentInstance with an optional host handler for WASI dispatch during start functions.
@@ -852,7 +852,26 @@ impl ComponentInstance {
         host_registry: Option<std::sync::Arc<kiln_host::CallbackRegistry>>,
         host_handler: Option<Box<dyn kiln_foundation::traits::HostImportHandler>>,
     ) -> Result<Self> {
-        Self::from_parsed_internal(id, parsed, host_registry, host_handler, false)
+        Self::from_parsed_internal(
+            id,
+            parsed,
+            host_registry,
+            host_handler,
+            false,
+            &mut Vec::new(),
+        )
+    }
+
+    /// Like [`Self::from_parsed_with_handler`]; when a part of the component does
+    /// not load or start, `failed_part` names it, from the outermost inwards.
+    pub fn from_parsed_naming_failed_part(
+        id: InstanceId,
+        parsed: &mut kiln_format::component::Component,
+        host_registry: Option<std::sync::Arc<kiln_host::CallbackRegistry>>,
+        host_handler: Option<Box<dyn kiln_foundation::traits::HostImportHandler>>,
+        failed_part: &mut Vec<String>,
+    ) -> Result<Self> {
+        Self::from_parsed_internal(id, parsed, host_registry, host_handler, false, failed_part)
     }
 
     /// Create a ComponentInstance in library mode (no _start required).
@@ -863,7 +882,14 @@ impl ComponentInstance {
         host_registry: Option<std::sync::Arc<kiln_host::CallbackRegistry>>,
         host_handler: Option<Box<dyn kiln_foundation::traits::HostImportHandler>>,
     ) -> Result<Self> {
-        Self::from_parsed_internal(id, parsed, host_registry, host_handler, true)
+        Self::from_parsed_internal(
+            id,
+            parsed,
+            host_registry,
+            host_handler,
+            true,
+            &mut Vec::new(),
+        )
     }
 
     /// Internal constructor supporting both command and library modes.
@@ -873,6 +899,7 @@ impl ComponentInstance {
         host_registry: Option<std::sync::Arc<kiln_host::CallbackRegistry>>,
         host_handler: Option<Box<dyn kiln_foundation::traits::HostImportHandler>>,
         library_mode: bool,
+        failed_part: &mut Vec<String>,
     ) -> Result<Self> {
         #[cfg(feature = "tracing")]
         trace!("from_parsed: ENTERED, Component passed by reference");
@@ -1420,7 +1447,9 @@ impl ComponentInstance {
                         trace!("Skipping load_wasm_unified diagnostics to avoid stack overflow");
 
                         // Load module into engine
-                        match engine.load_module(binary) {
+                        match kiln_decoder::validate::refuse_miscalculated(binary)
+                            .and_then(|()| engine.load_module(binary))
+                        {
                             Ok(module_handle) => {
                                 // Get the import namespaces from the loaded module
                                 let import_namespaces =
@@ -1765,13 +1794,16 @@ impl ComponentInstance {
                                     Err(e) => {
                                         #[cfg(feature = "tracing")]
                                         tracing::warn!(core_instance_idx, %e, "Core instance instantiation failed");
-                                        // Continue with other modules
+                                        failed_part.push(format!("core module {module_idx}"));
+                                        return Err(e);
                                     },
                                 }
                             },
                             Err(e) => {
                                 #[cfg(feature = "tracing")]
                                 tracing::warn!(module_idx, %e, "Core module load failed");
+                                failed_part.push(format!("core module {module_idx}"));
+                                return Err(e);
                             },
                         }
                     },
@@ -2047,11 +2079,14 @@ impl ComponentInstance {
                             // Recursively instantiate the nested component
                             // Pass the parent's host_registry so nested components can resolve WASI imports
 
-                            match Self::from_parsed_library(
+                            let mut inner_part = Vec::new();
+                            match Self::from_parsed_internal(
                                 nested_id,
                                 &mut nested_component_clone,
                                 host_registry.clone(),
                                 None,
+                                true,
+                                &mut inner_part,
                             ) {
                                 Ok(child_instance) => {
                                     // Build exports map for this nested instance
@@ -2097,23 +2132,16 @@ impl ComponentInstance {
                                     nested_instances.push(nested);
                                 },
                                 Err(e) => {
-                                    // Provide detailed error context for debugging via println
-                                    // (the static error message is complemented by this output)
-
-                                    // For non-critical nested components, continue without them.
-                                    // The parent can still function if only some nested components fail.
-                                    // This handles WAC-composed components where some nested components
-                                    // have inter-component imports we can't resolve yet.
                                     #[cfg(feature = "tracing")]
                                     tracing::warn!(
                                         comp_idx = comp_idx,
                                         inst_idx = inst_idx,
                                         error = %e,
-                                        "Nested component instantiation failed, continuing"
+                                        "Nested component instantiation failed"
                                     );
-                                    // Store empty exports for this instance so alias resolution doesn't crash
-                                    component_instance_exports
-                                        .insert(inst_idx, std::collections::HashMap::new());
+                                    failed_part.push(format!("nested component {comp_idx}"));
+                                    failed_part.append(&mut inner_part);
+                                    return Err(e);
                                 },
                             }
                         }
@@ -4369,11 +4397,9 @@ impl ComponentInstance {
     /// result is non-scalar, or when the core result arity does not match.
     /// Invoke the resolved `wasi:cli/run` canonical command entry (#364,
     /// REQ_COMPONENT_RUN): execute the backing core `run` export on the main
-    /// instance handle. `run` takes no arguments; its result is the command's
-    /// exit status and is not lifted here — the command runs for effect, matching
-    /// the `wasi:cli/run` command-runner contract (and mirroring how the legacy
-    /// entry-point path returned no value on success). FAIL LOUD when the engine
-    /// or main instance handle is unavailable.
+    /// instance handle. `run` takes no arguments and returns no lifted value; an
+    /// `err` result is an error that carries the guest's exit status. FAIL LOUD
+    /// when the engine or main instance handle is unavailable.
     #[cfg(all(feature = "std", feature = "kiln-execution"))]
     fn call_command_entry(&mut self, core_export_name: &str) -> Result<Vec<ComponentValue>> {
         use kiln_runtime::engine::CapabilityEngine;
@@ -4389,7 +4415,8 @@ impl ComponentInstance {
         };
         let engine = engine_box.as_mut();
 
-        let _ = engine.execute(handle, core_export_name, &[])?;
+        let results = engine.execute(handle, core_export_name, &[])?;
+        kiln_runtime::engine::run_result_status(&results)?;
         Ok(Vec::new())
     }
 
@@ -4646,23 +4673,20 @@ impl ComponentInstance {
                     "run",
                     "main",
                 ];
-                let mut last_error = None;
-
+                // One entry runs, once: after a trap or an exit no other is tried.
                 for entry_point in entry_points {
-                    match engine.execute(instance_handle, entry_point, &wasm_args) {
-                        Ok(results) => {
-                            return Ok(vec![]); // wasi:cli/run returns nothing on success
-                        },
-                        Err(e) => {
-                            last_error = Some(e);
-                        },
+                    if engine.has_function(instance_handle, entry_point)? {
+                        let results = engine.execute(instance_handle, entry_point, &wasm_args)?;
+                        // `_start` returns nothing, `run` its status
+                        if !results.is_empty() {
+                            kiln_runtime::engine::run_result_status(&results)?;
+                        }
+                        return Ok(vec![]);
                     }
                 }
-
-                // All entry points failed
-                if let Some(e) = last_error {
-                    return Err(e);
-                }
+                return Err(Error::runtime_execution_error(
+                    "component has no entry point kiln can run",
+                ));
             }
         }
 

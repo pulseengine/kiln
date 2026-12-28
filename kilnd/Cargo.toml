@@ -37,7 +37,6 @@ kiln-panic = { workspace = true, default-features = false }
 kiln-runtime = { workspace = true, default-features = false, optional = true }
 kiln-platform = { workspace = true, default-features = false, optional = true }
 kiln-host = { workspace = true, default-features = false, optional = true }
-kiln-component = { workspace = true, default-features = false, optional = true }
 kiln-decoder = { workspace = true, default-features = false, optional = true }
 kiln-debug = { workspace = true, default-features = false, optional = true }
 
@@ -81,6 +80,8 @@ kiln-execution = [
     "dep:kiln-runtime",
     "dep:kiln-platform",
     "dep:kiln-host",
+    "dep:kiln-decoder",
+    "kiln-decoder/std",
     "kiln-runtime/std",
     "kiln-platform/std",
     "kiln-host/std"
@@ -96,7 +97,7 @@ tracing = [
 ]
 
 # WASI support features
-wasi = ["kiln-execution", "dep:kiln-wasi", "kiln-wasi/preview2", "kiln-wasi/std", "kiln-runtime/wasi", "kiln-component?/wasi"]
+wasi = ["kiln-execution", "dep:kiln-wasi", "kiln-wasi/preview2", "kiln-wasi/std", "kiln-runtime/wasi"]
 wasi-filesystem = ["wasi", "kiln-wasi/wasi-filesystem"]
 wasi-cli = ["wasi", "kiln-wasi/wasi-cli"]
 wasi-clocks = ["wasi", "kiln-wasi/wasi-clocks"]
@@ -105,7 +106,7 @@ wasi-random = ["wasi", "kiln-wasi/wasi-random"]
 wasi-nn = ["wasi", "kiln-wasi/wasi-nn"]
 
 # Component model support
-component-model = ["kiln-execution", "dep:kiln-component", "dep:kiln-decoder", "kiln-component/std", "kiln-component/kiln-execution", "kiln-decoder/std"]
+component-model = ["kiln-execution", "dep:kiln-decoder", "kiln-decoder/std"]
 
 # Debugger and profiler support - enables runtime debugging callbacks
 debugger = ["kiln-execution", "dep:kiln-debug", "kiln-debug/runtime-traits", "kiln-runtime/debugger"]

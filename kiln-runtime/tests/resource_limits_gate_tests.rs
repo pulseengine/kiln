@@ -383,3 +383,64 @@ fn builder_from_binary_selects_manifest_asil_level() {
         debug
     );
 }
+
+/// A module's own limit lowers what the runtime may keep for exceptions, and
+/// never raises it: not above the host's limit, not above the fixed one, and not
+/// by loading a second module.
+#[test]
+#[serial_test::serial]
+fn a_module_cannot_raise_the_limit_for_kept_exceptions() {
+    let module = |count: u32, manifest: Option<u64>| {
+        let bytes = wasm(&format!(
+            r#"(module (tag $e (param i64 i64 i64))
+              (func (export "f") (local $i i32)
+                loop $l
+                  local.get $i i32.const 1 i32.add local.set $i
+                  block $c (result exnref)
+                    try_table (catch_all_ref $c)
+                      i64.const 1 i64.const 1 i64.const 1 throw $e
+                    end
+                    unreachable
+                  end
+                  drop
+                  local.get $i i32.const {count} i32.lt_u br_if $l
+                end))"#
+        ));
+        match manifest {
+            Some(limit) => append_custom_section(
+                bytes,
+                RESOURCE_LIMITS_SECTION_NAME,
+                &manifest_payload(limit),
+            ),
+            None => bytes,
+        }
+    };
+    let (small, large) = (16 * WASM_PAGE, 65_535 * WASM_PAGE);
+    for (host, manifests, count, runs) in [
+        (None, vec![Some(large)], 1_000_000, false),
+        (Some(small), vec![Some(large)], 100_000, false),
+        (Some(large), vec![Some(small)], 100_000, false),
+        (Some(large), vec![Some(small), Some(large)], 100_000, false),
+        (Some(large), vec![Some(large)], 100_000, true),
+    ] {
+        let mut engine =
+            CapabilityAwareEngine::with_preset(EnginePreset::QM).expect("engine construction");
+        if let Some(host) = host {
+            engine.set_resource_limits(EngineResourceLimits::from_max_memory_bytes(host));
+        }
+        let mut last = None;
+        for manifest in &manifests {
+            last = Some(engine.load_module(&module(count, *manifest)).expect("module loads"));
+        }
+        let instance = engine.instantiate(last.expect("one module")).expect("instantiates");
+        let result = engine.execute(instance, "f", &[]);
+        assert_eq!(
+            result.is_ok(),
+            runs,
+            "host {host:?}, modules {manifests:?}: {result:?}"
+        );
+        if let Err(e) = result {
+            assert!(e.message.contains("caught exceptions"), "{}", e.message);
+        }
+    }
+}

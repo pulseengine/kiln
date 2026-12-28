@@ -164,6 +164,27 @@ pub fn decode_component_binary(binary: &[u8]) -> Result<Component> {
 /// * `Result<Component>` - The decoded component or an error
 #[cfg(feature = "std")]
 pub fn decode_component(binary: &[u8]) -> Result<Component> {
+    let component = decode_part(binary, 0)?;
+    crate::validate::validate(binary)?;
+    Ok(component)
+}
+
+/// Refuses more than 32 components or types inside each other. The decoder calls
+/// itself for each level, so a file must not decide how deep that goes.
+#[cfg(feature = "std")]
+pub(crate) fn check_depth(depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Err(Error::parse_error("Components are nested too deeply"));
+    }
+    Ok(())
+}
+
+/// Decodes a component that lies inside `depth` others, without the type check.
+/// A nested component may refer to its parent, so only the outermost one can be
+/// checked, with all its parts.
+#[cfg(feature = "std")]
+pub(crate) fn decode_part(binary: &[u8], depth: usize) -> Result<Component> {
+    check_depth(depth)?;
     // Detect binary type first
     #[cfg(feature = "std")]
     let binary_type = crate::utils::detect_binary_type(binary)?;
@@ -202,7 +223,7 @@ pub fn decode_component(binary: &[u8]) -> Result<Component> {
             component.binary = Some(binary.to_vec());
 
             // Parse component sections
-            parse_component_sections(&binary[8..], &mut component)?;
+            parse_component_sections(&binary[8..], &mut component, depth)?;
 
             Ok(component)
         },
@@ -211,7 +232,7 @@ pub fn decode_component(binary: &[u8]) -> Result<Component> {
 
 /// Parse the sections of a Component Model component
 #[cfg(feature = "std")]
-fn parse_component_sections(data: &[u8], component: &mut Component) -> Result<()> {
+fn parse_component_sections(data: &[u8], component: &mut Component, depth: usize) -> Result<()> {
     let mut offset = 0;
 
     // Track index counters for each sort to assign dest_idx to aliases
@@ -322,7 +343,7 @@ fn parse_component_sections(data: &[u8], component: &mut Component) -> Result<()
             },
             0x04 => {
                 // Section 4: Component (nested component definitions)
-                match parse::parse_component_section(section_data) {
+                match parse::parse_component_section(section_data, depth + 1) {
                     Ok((components, _bytes_consumed)) => {
                         #[cfg(feature = "tracing")]
                         kiln_foundation::tracing::trace!(
@@ -470,7 +491,7 @@ fn parse_component_sections(data: &[u8], component: &mut Component) -> Result<()
             },
             0x07 => {
                 // Section 7: Types
-                match parse::parse_component_type_section(section_data) {
+                match parse::parse_component_type_section(section_data, depth) {
                     Ok((types, _)) => {
                         component.types.extend(types);
                     },

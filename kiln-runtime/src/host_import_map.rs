@@ -129,6 +129,11 @@ impl RefusedMemory {
         reason: "Host import needs memory, but the import map could not determine the owning \
                  instance's memory",
     };
+    /// Several memories, and no import map says whose the call means.
+    pub const NO_MAP: Self = Self {
+        reason: "System call in a module with several memories: run it with --import-map and the file \
+                 meld fuse --emit-import-map writes",
+    };
 }
 
 impl RefusedMemory {
@@ -136,6 +141,12 @@ impl RefusedMemory {
     /// import map says which memory it owns.
     pub const OWNER_UNDETERMINED_REASON: &'static str = "Host import carries a meld $N instance suffix in a multi-memory module; \
          the owning instance cannot be determined without an import map";
+
+    /// Why an access fails.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
 }
 
 impl MemoryAccessor for RefusedMemory {

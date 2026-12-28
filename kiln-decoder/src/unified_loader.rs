@@ -222,6 +222,8 @@ pub fn load_wasm_unified(binary: &[u8]) -> Result<WasmInfo> {
             return Err(Error::runtime_execution_error("Unknown WebAssembly format"));
         },
     }
+    #[cfg(feature = "std")]
+    crate::validate::validate(binary)?;
 
     Ok(info)
 }

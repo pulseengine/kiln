@@ -474,8 +474,8 @@ fn validate_code_body_leb128(data: &[u8]) -> Result<bool> {
                 let (subop, bytes) = read_leb128_u32(data, offset)?;
                 offset += bytes;
                 // SIMD load/store ops have memarg
-                if subop <= 11 {
-                    // v128.load, v128.loadNxM_s/u, etc. — memarg only
+                if subop <= 11 || subop == 92 || subop == 93 {
+                    // v128.load, v128.loadNxM_s/u, v128.loadN_zero (92, 93), etc. — memarg only
                     let (align_raw, bytes) = read_leb128_u32(data, offset)?;
                     offset += bytes;
                     if (align_raw & 0x40) != 0 {
@@ -528,7 +528,7 @@ fn validate_code_body_leb128(data: &[u8]) -> Result<bool> {
                     }
                     let (_, bytes) = read_leb128_u64(data, offset)?;
                     offset += bytes;
-                } else if subop == 0x00 || subop == 0x01 {
+                } else if subop <= 0x02 {
                     // memory.atomic.notify / memory.atomic.wait32/64 - memarg
                     let (align_raw, bytes) = read_leb128_u32(data, offset)?;
                     offset += bytes;
@@ -3724,12 +3724,13 @@ impl<'a> StreamingDecoder<'a> {
         Ok(())
     }
 
-    /// Finish decoding and return the module
-    /// Finish decoding and return the module (std version)
+    /// Finish decoding, type-check the whole binary and return the module
     #[cfg(feature = "std")]
     pub fn finish(self) -> Result<KilnModule> {
         // Perform cross-section validation
         self.validate_cross_section_counts()?;
+        // After decoding, so that a malformed module keeps the decoder's error.
+        crate::validate::validate(self.binary)?;
 
         #[cfg(feature = "tracing")]
         trace!(
@@ -3769,19 +3770,13 @@ pub fn decode_module_streaming(binary: &[u8]) -> Result<KilnModule> {
     // Scope drops here, memory available for reuse
 }
 
-/// Decode a WebAssembly module using streaming processing (no_std version)
+/// Why the no_std build loads no module.
 #[cfg(not(feature = "std"))]
-pub fn decode_module_streaming(binary: &[u8]) -> Result<KilnModule<NoStdProvider<8192>>> {
-    let mut decoder = StreamingDecoder::new(binary)?;
+pub(crate) const NO_CHECK_WITHOUT_STD: Error =
+    Error::runtime_not_implemented("modules are type-checked, and so loaded, only with std");
 
-    // First validate and decode the header
-    decoder.decode_header()?;
-
-    // Process sections one at a time
-    while decoder.process_next_section()? {
-        // Each section is processed with minimal memory usage
-    }
-
-    // Return the completed module
-    decoder.finish()
+/// Refuses every module: the type check at load exists only with `std`.
+#[cfg(not(feature = "std"))]
+pub fn decode_module_streaming(_binary: &[u8]) -> Result<KilnModule<NoStdProvider<8192>>> {
+    Err(NO_CHECK_WITHOUT_STD)
 }

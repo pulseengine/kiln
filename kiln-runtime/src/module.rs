@@ -1148,7 +1148,18 @@ impl Module {
         let mut stack: Vec<Value> = Vec::new();
         let mut pos = 0;
 
+        // What runs has to be what was checked: both must see the same instructions
+        #[cfg(feature = "std")]
+        let mut checked = kiln_decoder::validate::InstructionStarts::new(init_bytes);
+
         while pos < init_bytes.len() {
+            #[cfg(feature = "std")]
+            if checked.next_start()? != Some(pos) {
+                return Err(Error::parse_error(
+                    crate::instruction_parser::DIFFERENT_INSTRUCTIONS,
+                ));
+            }
+
             let opcode = init_bytes[pos];
             pos += 1;
 
@@ -1712,7 +1723,18 @@ impl Module {
         let mut stack: Vec<Value> = Vec::new();
         let mut pos = 0;
 
+        // What runs has to be what was checked: both must see the same instructions
+        #[cfg(feature = "std")]
+        let mut checked = kiln_decoder::validate::InstructionStarts::new(init_bytes);
+
         while pos < init_bytes.len() {
+            #[cfg(feature = "std")]
+            if checked.next_start()? != Some(pos) {
+                return Err(Error::parse_error(
+                    crate::instruction_parser::DIFFERENT_INSTRUCTIONS,
+                ));
+            }
+
             let opcode = init_bytes[pos];
             pos += 1;
 
@@ -2884,6 +2906,7 @@ impl Module {
 
         for (elem_idx, elem_seg) in kiln_module.elements.iter().enumerate() {
             use kiln_format::pure_format_types::{PureElementInit, PureElementMode};
+            use kiln_foundation::types::Instruction;
 
             // Parse offset from the offset_expr_bytes
             let (mode, table_idx, offset_value) = match &elem_seg.mode {
@@ -2968,80 +2991,20 @@ impl Module {
                         if expr.is_empty() {
                             continue;
                         }
-                        match expr[0] {
-                            0xD2 => {
-                                // ref.func instruction (0xD2 followed by funcidx)
-                                if expr.len() > 1 {
-                                    let (func_idx, _) =
-                                        crate::instruction_parser::read_leb128_u32(expr, 1)?;
-                                    #[cfg(feature = "tracing")]
-                                    if i < 5 {
-                                        trace!(
-                                            elem_offset = offset_value + i as u32,
-                                            func_idx = func_idx,
-                                            "Element item = func (from ref.func)"
-                                        );
-                                    }
-                                    items.push(func_idx)?;
-                                }
+                        let instructions =
+                            crate::instruction_parser::parse_instructions_with_provider(
+                                expr.as_slice(),
+                                shared_provider.clone(),
+                            )?;
+                        match instructions.as_slice() {
+                            [Instruction::RefFunc(func_idx), Instruction::End] => {
+                                items.push(*func_idx)?;
                             },
-                            0xD0 => {
-                                // ref.null instruction (0xD0 followed by heap type)
-                                // Use u32::MAX as sentinel value to indicate null reference
-                                #[cfg(feature = "tracing")]
-                                if i < 5 {
-                                    trace!(
-                                        elem_offset = offset_value + i as u32,
-                                        "Element item = ref.null"
-                                    );
-                                }
-                                items.push(u32::MAX)?; // Sentinel for null reference
-                            },
-                            0x23 => {
-                                // global.get instruction - defer evaluation
-                                // Store the expression for later evaluation during element init
-                                let (global_idx, _) =
-                                    crate::instruction_parser::read_leb128_u32(expr, 1)?;
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    elem_offset = offset_value + i as u32,
-                                    global_idx = global_idx,
-                                    "Element item = global.get (deferred)"
-                                );
-                                let expr_insts =
-                                    crate::instruction_parser::parse_instructions_with_provider(
-                                        expr.as_slice(),
-                                        shared_provider.clone(),
-                                    )?;
-                                deferred_item_exprs.push((
-                                    i as u32,
-                                    KilnExpr {
-                                        instructions: expr_insts,
-                                    },
-                                ));
-                                // Push placeholder for deferred item
-                                items.push(u32::MAX - 1)?; // Sentinel for deferred evaluation
-                            },
+                            // Sentinel for null reference
+                            [Instruction::RefNull(_), Instruction::End] => items.push(u32::MAX)?,
+                            // Evaluated during element init, because it can use globals
                             _ => {
-                                // Non-trivial expression (e.g., i32.const + ref.i31, struct.new, etc.)
-                                // Defer to item_exprs for full evaluation during initialization
-                                #[cfg(feature = "tracing")]
-                                trace!(
-                                    elem_offset = offset_value + i as u32,
-                                    opcode = format_args!("0x{:02X}", expr[0]),
-                                    "Element item = expression (deferred)"
-                                );
-                                let expr_insts =
-                                    crate::instruction_parser::parse_instructions_with_provider(
-                                        expr.as_slice(),
-                                        shared_provider.clone(),
-                                    )?;
-                                deferred_item_exprs.push((
-                                    i as u32,
-                                    KilnExpr {
-                                        instructions: expr_insts,
-                                    },
-                                ));
+                                deferred_item_exprs.push((i as u32, KilnExpr { instructions }));
                                 items.push(u32::MAX - 1)?; // Sentinel for deferred evaluation
                             },
                         }

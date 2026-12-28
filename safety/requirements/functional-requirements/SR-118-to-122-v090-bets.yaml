@@ -4,8 +4,8 @@ artifacts:
     type: requirement
     title: "Serves North Star O5: kiln CI runs the pinned dogfood components on kiln and wasmtime and fails on any difference"
     status: approved
-    release: v0.10.0
-    description: "Bet 1 of docs/architecture/v0.9.0-release-plan.md (draft, maintainer decides scope). REQUIRED: a required CI job shall run each component in a pinned dogfood manifest (first entry: pulseengine.eu's north-star-check, meld-fused) on kiln and on wasmtime, and shall fail on any difference in stdout, stderr or exit status. Inputs cover a passing case, the exit-2 cases and a rule-breaking case. Verified by: the job required and green on main, and a negative control where a manifest entry whose expected output is altered turns the job red. Indicator: O5 counts the gate only when the pulseengine.eu O5 script reports it (signature verified, equivalence test against the old implementation in CI, no *_GAP switch, inventory N published)."
+    release: v0.11.0
+    description: "Bet 1 of docs/architecture/v0.9.0-release-plan.md (draft, maintainer decides scope). REQUIRED: a required CI job shall run each component in a pinned dogfood manifest (first entry: pulseengine.eu's north-star-check, meld-fused) on kiln and on wasmtime, and shall fail on any difference in stdout, stderr or exit status. Inputs cover a passing case, the exit-2 cases and a rule-breaking case. Verified by: the job required and green on main, and a negative control where a manifest entry whose expected output is altered turns the job red. Indicator: O5 counts the gate only when the pulseengine.eu O5 script reports it (signature verified, equivalence test against the old implementation in CI, no *_GAP switch, inventory N published). RELEASE (2026-12-25): moved to v0.11.0."
     tags: [north-star-o5, dogfood, ci, wasip2]
     links:
       - type: refines
@@ -60,9 +60,8 @@ artifacts:
   - id: SR-122
     type: requirement
     title: "Serves North Star O4: kiln CI classifies changed paths with the shared classifier and runs every gate for any path it cannot classify"
-    status: approved
-    release: v0.10.0
-    description: "Bet 4 of docs/architecture/v0.9.0-release-plan.md (draft). Baseline 2026-11-19: merged PRs 2026-10-19..2026-11-19 by people other than the maintainer: 0 (88 maintainer, 9 dependabot). REQUIRED: kiln CI shall use the shared path classifier (sieve, from the varve layer) so that heavy jobs run on a PR only when their inputs change and always on main; any path it cannot classify, and any change under .github/, tool pins or the submodule, shall run every gate; required checks shall still report on every PR. Verified by: a control on every PR in which a planted change to a heavy job's real input selects that job and a docs-only change does not. Indicator: O4 is assessed one varve layer after release (external human contributors only; bots and agent accounts excluded; guard: reverted or reopened work)."
+    status: rejected
+    description: "Withdrawn. kiln's CI no longer plans to select jobs by changed files. The text below is kept as it was approved. Bet 4 of docs/architecture/v0.9.0-release-plan.md (draft). Baseline 2026-11-19: merged PRs 2026-10-19..2026-11-19 by people other than the maintainer: 0 (88 maintainer, 9 dependabot). REQUIRED: kiln CI shall use the shared path classifier (sieve, from the varve layer) so that heavy jobs run on a PR only when their inputs change and always on main; any path it cannot classify, and any change under .github/, tool pins or the submodule, shall run every gate; required checks shall still report on every PR. Verified by: a control on every PR in which a planted change to a heavy job's real input selects that job and a docs-only change does not. Indicator: O4 is assessed one varve layer after release (external human contributors only; bots and agent accounts excluded; guard: reverted or reopened work)."
     tags: [north-star-o4, ci, sieve]
     provenance:
       created-by: ai

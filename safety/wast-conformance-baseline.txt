@@ -1,9 +1,6 @@
-br_on_cast.wast
-br_on_cast_fail.wast
-br_on_non_null.wast
-br_on_null.wast
 names.wast
 proposals/custom-descriptors/array_new_exact.wast
+proposals/custom-descriptors/binary-descriptors.wast
 proposals/custom-descriptors/br_on_cast.wast
 proposals/custom-descriptors/br_on_cast_desc_eq.wast
 proposals/custom-descriptors/br_on_cast_desc_eq_fail.wast
@@ -15,4 +12,3 @@ proposals/custom-descriptors/exact.wast
 proposals/custom-descriptors/ref_cast_desc_eq.wast
 proposals/custom-descriptors/ref_get_desc.wast
 proposals/custom-descriptors/struct_new_desc.wast
-return_call_ref.wast
