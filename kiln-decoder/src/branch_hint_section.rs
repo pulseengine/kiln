@@ -290,9 +290,9 @@ pub fn parse_branch_hint_section(data: &[u8]) -> Result<BranchHintSection> {
             let (instruction_offset, consumed) = read_leb128_u32(data, offset)?;
             offset += consumed;
 
-            // Read hint value
-            let (hint_byte, consumed) = read_u8(data, offset)?;
-            offset += consumed;
+            // Unlike read_leb128_u32, read_u8 returns the next absolute offset.
+            let (hint_byte, next_offset) = read_u8(data, offset)?;
+            offset = next_offset;
 
             let hint_value = BranchHintValue::from_byte(hint_byte)?;
             function_hints.add_hint(instruction_offset, hint_value)?;
@@ -411,7 +411,6 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    #[ignore = "#580: branch hint section does not round-trip"]
     fn test_parse_encode_round_trip() {
         // Create a test section
         let mut section = BranchHintSection::new();
@@ -437,6 +436,40 @@ mod tests {
         assert_eq!(parsed.get_hint(0, 10), Some(BranchHintValue::LikelyTrue));
         assert_eq!(parsed.get_hint(0, 20), Some(BranchHintValue::LikelyFalse));
         assert_eq!(parsed.get_hint(2, 30), Some(BranchHintValue::LikelyTrue));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_parse_multiple_function_hints() {
+        // Fixed payload in Kiln's existing format, independent of map iteration order.
+        let data = [
+            0x02, // two functions
+            0x00, 0x02, // function 0, two hints
+            0x0a, 0x01, // offset 10, likely true
+            0xac, 0x02, 0x00, // offset 300, likely false
+            0x02, 0x01, // function 2, one hint
+            0x80, 0x01, 0x01, // offset 128, likely true
+        ];
+
+        let section = parse_branch_hint_section(&data).unwrap();
+        assert_eq!(section.function_count(), 2);
+        assert_eq!(section.total_hint_count(), 3);
+        assert_eq!(section.get_hint(0, 10), Some(BranchHintValue::LikelyTrue));
+        assert_eq!(section.get_hint(0, 300), Some(BranchHintValue::LikelyFalse));
+        assert_eq!(section.get_hint(2, 128), Some(BranchHintValue::LikelyTrue));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_single_hint_bytes() {
+        for (data, expected) in [
+            ([0x01, 0x00, 0x01, 0x05, 0x00], BranchHintValue::LikelyFalse),
+            ([0x01, 0x00, 0x01, 0x05, 0x01], BranchHintValue::LikelyTrue),
+        ] {
+            let section = parse_branch_hint_section(&data).unwrap();
+            assert_eq!(section.get_hint(0, 5), Some(expected));
+            assert_eq!(encode_branch_hint_section(&section).unwrap(), data);
+        }
     }
 
     #[test]
