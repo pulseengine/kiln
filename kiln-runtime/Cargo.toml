@@ -242,7 +242,7 @@ kani-verifier = []
 serial_test = "4.0"
 wat = "1.244"
 # The checker's own stack heights, to compare the interpreter with
-wasmparser = { version = "0.263.0", default-features = false, features = ["std", "validate", "features"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 # Interpreter instruction-throughput baseline (compute loop + memory loop).
