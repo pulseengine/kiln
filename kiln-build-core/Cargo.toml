@@ -36,7 +36,7 @@ toml = "1.1"
 md5 = "0.8"
 
 # WAST test suite support
-wast = "263.0"
+wast = "264.0"
 wat = "1.244.0"
 
 # Internal Kiln crates
